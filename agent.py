@@ -1,12 +1,13 @@
 """Astronomy-only, knowledge-base-first hybrid answering with explicit provenance."""
 import unicodedata
 import re
-from classifier import classify_question
+from classifier import classify_question, NEEDS_CLARIFICATION
 from llm import complete, LLMError, LLMFormatError, StructuredSession, parse_object
 from retriever import Retriever
-from config import MAX_QUESTION, MAX_HISTORY_TURNS, MAX_HISTORY_ANSWER
+from config import MAX_QUESTION, MAX_HISTORY_TURNS, MAX_HISTORY_ANSWER, MAX_HISTORY_CHARS
 
 REFUSAL = "抱歉，我是 ASTRA · 星知，只回答天文学相关问题。你可以询问行星、恒星、星系、黑洞或天文观测。"
+CLARIFY = "你想了解或比较哪个天体？请补充具体对象，我就能继续回答你的天文学问题。"
 MISSING = "这个问题属于天文学，但目前没有足够可靠的信息支持回答。你可以补充条件、换一种问法，或查阅权威天文资料。"
 BASIS = frozenset({"knowledge_base", "reasoning", "mixed", "model"})
 HISTORY_BASIS = BASIS | {"local"}
@@ -36,6 +37,10 @@ query 是供检索的规范化问法，不得替代对原始 question 真实意�
 只输入一个天体或明确天文名词时，默认从天文学角度介绍其基本属性。
 合理处理输入法错字；若有重大歧义，不要强行猜测。
 history 和 previous 仅帮助理解追问、代词和比较对象，不是经核验的知识依据。
+history 的 question 是原始提问，query 是上轮补全的独立问法；按会话顺序联系理解。
+当前 query 若已明确补全省略主语，应按其对象顺序和比较方向回答；
+例如“地球”后问“比木星大吗”，答案应比较地球是否比木星大，而不是介绍木星。
+若用户明确切换话题，以当前问题为准。不要凭空补充未指定的对象。
 失败轮次的用户原问题仍是上下文；如果上一问关于光逃不出黑洞，当前继续追问为什么逃不出，
 要解释光的命运，而非泛泛讨论物体；从事件视界和时空因果关系解释，不简单表述为光被牛顿引力拉住。
 优先使用 evidence，但知识库是参考而不是回答许可。不要要求一段资料完整包含答案：
@@ -82,9 +87,9 @@ def clean_history(history):
         if not isinstance(question, str) or not question.strip():
             continue
         state = turn.get("status", "answered")
-        if state not in ("answered", "insufficient", "refused", "error", "invalid"):
+        if state not in ("answered", "insufficient", "refused", "error", "invalid", "clarify"):
             continue
-        if state == "answered" and (not isinstance(answer, str) or not answer.strip()):
+        if state == "answered" and not isinstance(answer, str):
             continue
         basis = turn.get("basis")
         entry = {"question": question.strip()[:MAX_QUESTION],
@@ -93,8 +98,26 @@ def clean_history(history):
         # Keep older clients compatible while making failures explicit.
         if "status" in turn:
             entry["status"] = state
+        query = turn.get("query")
+        if (state in ("answered", "insufficient", "error") and isinstance(query, str)
+                and 0 < len(query.strip()) <= MAX_QUESTION and query.strip() != entry["question"]):
+            entry["query"] = query.strip()
         turns.append(entry)
-    return turns
+    # Reserve the newest question/resolved-query pairs first; then spend the
+    # remaining budget on recent answers, preserving chronological order.
+    kept, remaining = [], MAX_HISTORY_CHARS
+    for entry in reversed(turns):
+        cost = len(entry["question"]) + len(entry.get("query", ""))
+        if cost > remaining:
+            break
+        remaining -= cost
+        kept.append(entry)
+    for entry in kept:
+        entry["answer"] = entry["answer"][:remaining]
+        remaining -= len(entry["answer"])
+        if not entry["answer"] and "status" not in entry:
+            entry["status"] = "answered"
+    return list(reversed(kept))
 
 
 UNVERIFIED_MARKER = re.compile(r"未经(?:本地)?知识库核验|未经过(?:本地)?知识库核验|模型知识补充|部分内容(?:来自|基于)模型")
@@ -153,6 +176,8 @@ class Astra:
             query = classify_question(question, previous, self.client, history, session)
             if query is None:
                 return result("refused", REFUSAL)
+            if query is NEEDS_CLARIFICATION:
+                return result("clarify", CLARIFY)
             hits = self.retriever.search(query, limit=5)
             evidence = [{"id": c.id, "title": c.title, "section": c.section, "text": c.text}
                         for c in hits]

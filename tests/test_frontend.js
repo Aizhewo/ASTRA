@@ -53,13 +53,34 @@ const send = q=>vm.runInContext('send('+JSON.stringify(q)+')',sandbox);
   response={status:'answered',basis:'local',answer:'我是 ASTRA · 星知',sources:[]};
   await send('你是谁');
   assert.equal(calls.at(-1).history.at(-1).status,'error');
+  assert.equal(calls.at(-1).history[1].query,'为什么光逃不出黑洞的引力');
   assert.equal(calls.at(-1).history.at(-1).answer,'');
   assert.match(flatten(current()),/功能介绍/);
   await send('你有什么用');
   await send('你是什么');
-  assert.equal(calls.at(-1).history.length,4);
+  assert.equal(calls.at(-1).history.length,5);
+  // Simulate a long conversation; retain the resolved questions under the
+  // character budget even when earlier answers must be dropped.
+  for(let i=0;i<12;i++){
+    response={status:'answered',basis:'model',answer:'星'.repeat(1500),query:'地球的问题'+i};
+    await send('问题'+i);
+  }
+  response={status:'clarify',answer:'请补充对象',sources:[]};
+  await send('比木星大吗');
+  const h=calls.at(-1).history;
+  assert.equal(h.length,10);
+  assert.equal(h[0].question,'问题2');
+  assert.equal(h[0].query,'地球的问题2');
+  assert.equal(h[0].answer,'');
+  assert.equal(h.at(-1).query,'地球的问题11');
+  assert.equal(h.at(-1).answer.length,1500);
+  assert.ok(h.reduce((n,t)=>n+t.question.length+t.answer.length+(t.query||'').length,0)<=8000);
+  assert.match(flatten(current()),/需要补充/);
+  await send('它呢');
+  assert.equal(calls.at(-1).history.at(-1).status,'clarify');
+  assert.equal(calls.at(-1).history.at(-1).answer,'');
   doc.getElementById('reset').listeners.click();
   await send('地球');
   assert.equal(calls.at(-1).history.length,0);
-  console.log('Frontend regression passed: failed turns, reset, safe Markdown and separate provenance.');
+  console.log('Frontend regression passed: resolved queries, 10-turn budget, clarification, failed turns, reset, safe Markdown and separate provenance.');
 })().catch(e=>{console.error(e);process.exitCode=1;});

@@ -2,8 +2,8 @@
 const $ = id => document.getElementById(id);
 const messages = $('messages'), welcome = $('welcome'), input = $('question');
 let conversationHistory = [], busy = false;
-const MAX_HISTORY_TURNS = 4, MAX_HISTORY_ANSWER = 1500;
-const stateNames = {answered:'已回答', refused:'超出领域', insufficient:'资料不足', error:'请求异常', invalid:'无效输入'};
+const MAX_HISTORY_TURNS = 10, MAX_HISTORY_ANSWER = 1500, MAX_HISTORY_CHARS = 8000;
+const stateNames = {answered:'已回答', refused:'超出领域', insufficient:'资料不足', error:'请求异常', invalid:'无效输入', clarify:'需要补充'};
 const basisNames = {knowledge_base:'知识库回答',reasoning:'综合推理',mixed:'知识库＋模型补充',model:'模型知识',local:'功能介绍'};
 function node(tag, cls, text) {
   const el = document.createElement(tag);
@@ -95,6 +95,19 @@ function renderAnswer(data, target, question = '') {
     target.append(details);
   }
 }
+// Keep resolved subject chains, even when long answers exhaust the budget.
+function trimHistory(turns) {
+  const kept=[]; let remaining=MAX_HISTORY_CHARS;
+  for (const turn of turns.slice(-MAX_HISTORY_TURNS).reverse()) {
+    const cost=turn.question.length+(turn.query || '').length;
+    if (cost>remaining) break;
+    remaining-=cost; kept.push({...turn});
+  }
+  for (const turn of kept) {
+    turn.answer=turn.answer.slice(0,remaining); remaining-=turn.answer.length;
+  }
+  return kept.reverse();
+}
 async function send(question) {
   question = question.trim();
   if (!question || busy) return;
@@ -111,14 +124,16 @@ async function send(question) {
     if (data.status==='answered' && typeof data.answer==='string') {
       const answer = data.answer + (data.supplement ? '\n模型知识补充（未经核验）：'+data.supplement : '');
       turn = {...turn,status:'answered',answer:answer.slice(0,MAX_HISTORY_ANSWER),basis:data.basis};
-    } else if (['refused','insufficient','invalid'].includes(data.status)) {
+    } else if (['refused','insufficient','invalid','clarify'].includes(data.status)) {
       turn.status = data.status;
     }
+    if (['answered','insufficient','error'].includes(turn.status) && typeof data.query==='string'
+        && data.query.trim() && data.query.length<=1000 && data.query!==turn.question) turn.query=data.query;
   } catch { renderAnswer({status:'error',answer:'无法连接本地服务，请确认 Termux 中 ASTRA 正在运行。'},target); }
   finally {
     // The question is useful context even when its answer failed.
     conversationHistory.push(turn);
-    conversationHistory = conversationHistory.slice(-MAX_HISTORY_TURNS);
+    conversationHistory = trimHistory(conversationHistory);
     busy=false; $('send').disabled=false; $('reset').disabled=false; scrollEnd();
   }
 }

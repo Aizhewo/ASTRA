@@ -11,6 +11,7 @@ from http.server import ThreadingHTTPServer
 
 from agent import Astra, clean_history
 from retriever import Retriever, normalize_query, entities
+from config import MAX_HISTORY_CHARS, MAX_HISTORY_TURNS
 from classifier import in_domain, classify_question, contextual_query
 from llm import LLMError, LLMFormatError, complete, parse_object
 from app import make_handler
@@ -286,10 +287,90 @@ class GateTests(unittest.TestCase):
         turns = [{"question":str(i)*1400,"answer":"星"*2000,"basis":"model"} for i in range(7)]
         turns += [None, {"question":"木星","answer":"test","basis":[]}]
         trimmed = clean_history(turns)
-        self.assertLessEqual(len(trimmed), 4)
+        self.assertLessEqual(len(trimmed), MAX_HISTORY_TURNS)
+        self.assertLessEqual(sum(len(t["question"])+len(t["answer"])+len(t.get("query","")) for t in trimmed), MAX_HISTORY_CHARS)
         self.assertEqual(trimmed[-1]["basis"], "unknown")
         self.assertTrue(all(len(t["question"]) <= 1000 and len(t["answer"]) <= 1500 for t in trimmed))
         self.assertEqual(clean_history({"question":"太阳"}), [])
+
+    def test_directed_comparison_in_both_directions(self):
+        for subject, target in (("地球", "木星"), ("木星", "地球"), ("金星", "水星")):
+            with self.subTest(subject=subject, target=target):
+                # Exercise real retrieval, not only a permissive gate mock.
+                expected = subject+"比"+target+"大吗"
+                def client(system, user, max_tokens):
+                    payload = json.loads(user)
+                    if "evidence" not in payload:
+                        if payload["normalized_question"] != expected:
+                            return '{"decision":"DENY"}'
+                        # A swapped model rewrite must not undo a clear local subject.
+                        return json.dumps({"decision":"ALLOW","query":target+"比"+subject+"大吗"})
+                    return mock(system, user, max_tokens)
+                mock = MockClient()
+                history = [{"question":subject,"answer":"介绍","basis":"model"}]
+                r = Astra(client=client).ask("比"+target+"大吗？", history=history)
+                self.assertEqual(r["status"], "answered")
+                self.assertEqual(r["query"], expected)
+                self.assertTrue(mock.calls[0]["evidence"])
+                self.assertEqual(entities(mock.calls[0]["query"]), {subject,target})
+
+    def test_resolved_query_survives_multiple_turns(self):
+        m = MockClient()
+        astra = Astra(client=m)
+        history = []
+        for q, expected in (("地球","地球"), ("它的质量呢？","地球的质量呢"),
+                            ("比木星大吗？","地球比木星大吗"),
+                            ("为什么呢？","地球比木星大吗，请解释原因"),
+                            ("它有多热？","地球有多热"),
+                            ("那金星呢？","金星有多热"),
+                            ("比水星大吗？","金星比水星大吗")):
+            with self.subTest(question=q):
+                r = astra.ask(q, history=history)
+                self.assertEqual(r["status"],"answered")
+                self.assertEqual(r["query"],expected)
+                history.append({"question":q,"query":r["query"],"answer":r["answer"],
+                                "status":r["status"],"basis":r["basis"]})
+
+    def test_generic_concept_and_unknown_name(self):
+        r = Astra(client=MockClient()).ask("它是怎么形成的？", history=[
+            {"question":"星系","answer":"星系简介","basis":"model"}])
+        self.assertEqual(r["query"],"星系是怎么形成的")
+        r = Astra(client=MockClient('{"decision":"ALLOW","query":"比邻星的质量是多少"}')).ask(
+            "它有多重？", history=[{"question":"比邻星","answer":"恒星简介","basis":"model"}])
+        self.assertEqual(r["query"],"比邻星的质量是多少")
+
+    def test_ambiguous_comparison_and_pronouns_clarify(self):
+        for q,h in (("比木星大吗", []), ("它多大", []),
+                    ("它多大", [{"question":"木星和地球哪个更大","answer":"木星","basis":"model"}]),
+                    ("比土星大吗", [{"question":"地球和木星的大小对比","answer":"比较","basis":"model"}])):
+            with self.subTest(question=q, history=h):
+                m = MockClient()
+                r = Astra(client=m).ask(q, history=h)
+                self.assertEqual(r["status"], "clarify")
+                self.assertEqual(len(m.calls), 1)
+                self.assertEqual(r["sources"], [])
+        m = MockClient('{"decision":"CLARIFY"}')
+        self.assertEqual(Astra(client=m).ask("它有多大")["status"],"clarify")
+
+    def test_switch_and_refusal_do_not_restore_stale_subject(self):
+        h = [{"question":"木星","answer":"介绍","basis":"model"},
+             {"question":"火星为什么是红色的","answer":"介绍","basis":"model"}]
+        self.assertEqual(contextual_query("它的质量呢","",h),"火星的质量呢")
+        h.append({"question":"写游戏代码","status":"refused","answer":""})
+        self.assertEqual(contextual_query("它的质量呢","",h),"它的质量呢")
+        self.assertEqual(Astra(client=MockClient("DENY")).ask("它能帮我写游戏代码吗", history=h)["status"],"refused")
+
+    def test_long_history_retains_questions_and_resolved_queries_first(self):
+        h = [{"question":f"问题{i}","query":f"地球的问题{i}","answer":"星"*1500,
+              "status":"answered","basis":"model"} for i in range(15)]
+        clean = clean_history(h)
+        self.assertEqual(len(clean),10)
+        self.assertEqual(clean[0]["question"],"问题5")
+        self.assertEqual(clean[-1]["query"],"地球的问题14")
+        self.assertEqual(clean[-1]["answer"],"星"*1500)
+        self.assertEqual(clean[0]["answer"],"")
+        self.assertLessEqual(sum(len(t["question"])+len(t["answer"])+len(t.get("query","")) for t in clean),8000)
+        self.assertEqual(clean_history(clean),clean)
 
     def test_history_does_not_bypass_current_domain_gate(self):
         m = MockClient("DENY")
