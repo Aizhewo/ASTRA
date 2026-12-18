@@ -815,7 +815,7 @@ class WebTests(unittest.TestCase):
                 self.assertGreater(len(r.read()), 50)
     def test_status(self):
         with urlopen(self.base+"/api/status") as r:
-            self.assertGreaterEqual(json.load(r)["documents"], 12)
+            self.assertEqual(json.load(r), {"documents": 30, "chunks": 152})
     def test_post(self):
         req = Request(self.base+"/api/chat", data=json.dumps({"question":"太阳是什么"}).encode(),
                       headers={"Content-Type":"application/json"})
@@ -831,6 +831,37 @@ class WebTests(unittest.TestCase):
         self.assertEqual(r["basis"], "knowledge_base")
         self.assertTrue(any("巨行星形成" in c["section"] for c in r["sources"]))
         self.assertEqual(r["status"], "answered")
+
+    def test_concurrent_chat_limit_and_recovery(self):
+        from concurrent.futures import ThreadPoolExecutor
+        started, finish = threading.Barrier(3), threading.Event()
+        def delayed(*args):
+            started.wait(timeout=5)
+            finish.wait(timeout=5)
+            return {"status": "answered", "answer": "完成"}
+        def post():
+            req = Request(self.base+"/api/chat", data=b'{"question":"Earth"}',
+                          headers={"Content-Type":"application/json"})
+            with urlopen(req, timeout=7) as reply:
+                return reply.status
+        with patch.object(Astra, "ask", side_effect=delayed), ThreadPoolExecutor(2) as pool:
+            workers = [pool.submit(post) for _ in range(2)]
+            try:
+                started.wait(timeout=5)
+                with self.assertRaises(HTTPError) as error:
+                    post()
+                self.assertEqual(error.exception.code, 503)
+            finally:
+                finish.set()
+            self.assertEqual([f.result() for f in workers], [200, 200])
+        self.assertEqual(post(), 200)
+
+    def test_malformed_unicode_and_nested_input(self):
+        for body in (br'{"question":"\ud800"}', b'{"history":' + b'['*1500 + b']'*1500 + b'}'):
+            req = Request(self.base+"/api/chat", data=body, headers={"Content-Type":"application/json"})
+            with self.assertRaises(HTTPError) as error:
+                urlopen(req)
+            self.assertEqual(error.exception.code, 400)
 
     def test_reject_external_origin(self):
         req = Request(self.base+"/api/chat", data=b'{}',

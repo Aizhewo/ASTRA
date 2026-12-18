@@ -1,6 +1,7 @@
 """Local BM25 retrieval with subject and topic-aware evidence filtering."""
 from collections import Counter
 from dataclasses import dataclass
+from hashlib import sha256
 from math import log
 from pathlib import Path
 import re
@@ -38,7 +39,7 @@ REVERSE_TYPO_RE = re.compile(r"(" + PLANET_RE + r")比进行(?=更|还|冷|热|�
 # retrieval hints, not facts and not a substitute for the answer model.
 BLACK_HOLE_ESCAPE = re.compile(r"逃(?:不出|不掉|不脱|不了|逸|离|出|脱)|无法离开|不能离开|无法出去|不能出去")
 ESCAPE_EVIDENCE = ("事件视界", "逃逸", "信号无法传给", "因果边界")
-SIZE_EVIDENCE = ("更大", "更小", "最大", "最小", "第二大", "大小", "体积", "直径", "半径", "尺寸")
+SIZE_EVIDENCE = ("较大", "较小", "更大", "更小", "最大", "最小", "第二大", "大小", "体积", "直径", "半径", "尺寸")
 TOPICS = (
     (("内部构造", "内部结构", "内部组成", "地核", "地幔", "地壳", "构造"),
      ("内部构造", "内部结构", "内部组成", "内部含有", "地核", "地幔", "地壳",
@@ -70,7 +71,7 @@ TOPICS = (
     (("密度",), ("密度",)),
     (("自转周期", "自转一周", "自转速度"), ("自转周期", "自转一周")),
     (("形成", "起源", "诞生"), ("形成", "起源", "诞生", "凝聚", "吸积")),
-    (("质量", "多重", "更重", "最重"), ("质量", "更重", "最重", "更轻", "最轻")),
+    (("质量", "多重", "更重", "最重", "重多少", "轻多少", "谁重", "谁轻", "更轻"), ("质量", "更重", "最重", "更轻", "最轻")),
     (("更大", "更小", "最大", "最小", "大小", "体积", "直径", "半径", "尺寸"),
      SIZE_EVIDENCE),
 )
@@ -98,6 +99,12 @@ def normalize_query(text):
     text = re.sub(r"((?:几|多少|多|[一二两三四五六七八九十0-9]+)颗)月亮", r"\1天然卫星", text)
     text = normalize(text)
     text = re.sub(r"比邻星\s+([bcd])(?![a-z0-9])", r"比邻星\1", text)
+    text = re.sub(r"(地月|月地|日地|地日)(?:之间|间)?(?:的)?(平均)?距离",
+                  lambda m: ("地球与月球" if "月" in m[1] else "地球与太阳")
+                  + "的" + (m[2] or "") + "距离", text)
+    if re.search(r"比邻星[bcd]", text):
+        # Compact lists such as “比邻星 b、c 和 d” denote separate bodies.
+        text = re.sub(r"(?<=[、,和与及])\s*([bcd])(?![a-z0-9])", r"比邻星\1", text)
     text = TYPO_RE.sub("金星", text)
     return REVERSE_TYPO_RE.sub(r"\1比金星", text)
 
@@ -157,7 +164,10 @@ class Chunk:
     text: str
 
     def citation(self):
-        return {"id": self.id, "title": self.title, "section": self.section,
+        # K numbers are scoped to the current index. A digest survives
+        # unrelated document insertions and changes with edits to the passage.
+        key = sha256("\0".join((self.path, self.section, self.text)).encode()).hexdigest()[:16]
+        return {"source_key": key, "id": self.id, "title": self.title, "section": self.section,
                 "path": self.path, "url": self.url, "excerpt": self.text[:280]}
 
 def load_chunks(root=KNOWLEDGE_DIR):
@@ -253,6 +263,14 @@ class Retriever:
         lead = ordered_targets[0] if ordered_targets else None
         tokens = query_tokens(query)
         topics = [evidence for triggers, evidence in TOPICS if contains_any(query, triggers)]
+        solar_members = ("太阳系" in query and "太阳系外" not in query and not targets and
+                         re.search(r"(?:哪些|几颗|多少颗?|哪八颗|哪八大)行星|行星(?:有哪|数量)", query))
+        if solar_members and len(topics) > 1:
+            # “有几颗行星有光环” asks for rings, not the total population.
+            topics = [p for p in topics if "候选行星" not in p]
+            solar_members = False
+        if solar_members:
+            topics = [("八颗", "八大行星")]
         # Conversational wording such as “光逃不出黑洞” refers to the
         # event-horizon explanation, even when no bigram matches “逃逸”.
         if "黑洞" in targets and BLACK_HOLE_ESCAPE.search(query):
@@ -299,6 +317,8 @@ class Retriever:
                 if not topics or len(targets) > 1 or single_property:
                     continue
             passage = self.leaves[i] + "\n" + self.bodies[i]
+            if solar_members and "太阳系" not in passage:
+                continue
             topic_hits = sum(contains_any(passage, phrases) for phrases in topics)
             if topics and not topic_hits:
                 continue
@@ -324,6 +344,12 @@ class Retriever:
                         (counts[t] + 1.5*(0.25+0.75*self.lengths[i]/self.avg))
                         for t in sorted(matched))
             score += 0.7 * sum(self.idf[t] for t in sorted(matched & self.heading_tokens[i]))
+            if solar_members:
+                listing = any(word in query for word in ("哪些", "哪几", "哪八", "有哪"))
+                if listing and all(name in passage for name in ("水星", "海王星")):
+                    score += 15
+                elif not listing and "有几颗行星" in self.leaves[i]:
+                    score += 15
             if targets:
                 score += 3.0 * len(targets & subject) + 1.0 * len(named)
                 if len(targets) > 1 and lead in subject:

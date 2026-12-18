@@ -13,6 +13,10 @@ class LLMFormatError(LLMError):
     """A response exists but cannot safely be parsed or validated."""
 
 
+class EvidenceError(LLMFormatError):
+    """Only fixed local validation messages may be sent back to the model."""
+
+
 def parse_object(raw):
     """Accept one JSON object, optionally enclosed in one complete code fence."""
     if not isinstance(raw, str):
@@ -49,14 +53,17 @@ class StructuredSession:
         while True:
             try:
                 return validator(self.client(system, user, max_tokens=max_tokens))
-            except LLMFormatError:
+            except LLMFormatError as exc:
                 if self.remaining <= 0:
                     raise LLMFormatError(f"{stage}输出格式或校验异常，请稍后重试。") from None
                 self.remaining -= 1
                 system += ("\n上一份输出未通过格式校验。重新输出一个完整合法的 JSON 对象，"
                            "不要加代码围栏或其他文字，保持原领域限制；答复尽量简洁。")
                 if stage == "回答":
-                    system += "不确定引用时使用无引用的 model 模式，不要编造来源。复核数值和单位：大质量使用科学计数法，不展开中文大数；比邻星候选行星c的周期是年而不是几天。"
+                    if isinstance(exc, EvidenceError):
+                        system += "请按证据更正，无法确定时省略有疑问的数值。" + str(exc)
+                    else:
+                        system += "核对引用 ID 与各字段，不能编造来源。"
                 else:
                     system += '只输出 decision 和允许时的 query 字段。'
 

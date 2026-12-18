@@ -2,7 +2,7 @@
 from llm import complete, StructuredSession, parse_object, LLMFormatError
 from config import MAX_QUESTION
 from retriever import normalize_query, entities, BLACK_HOLE_ESCAPE
-from conversation import DIRECT_TERMS, LIGHT, resolve_context, ATTRIBUTES, neighbour_comparison, standalone_question
+from conversation import DIRECT_TERMS, LIGHT, resolve_context, ATTRIBUTES, neighbour_comparison, independent_turn, frame
 
 NEEDS_CLARIFICATION = object()
 
@@ -25,6 +25,8 @@ history 包括回答失败的提问，失败不代表话题终止。优先继承
 上一轮回答可能引入新主体，例如“地球的天然卫星叫什么”答“月球”，下一轮“它多大”可能指月球。
 normalized_question 只是候选，若原句与回答历史明确支持另一指代，修正候选，不要机械继承。
 “比邻星是什么”是独立的天文问题，不是比较句。邻星、其邻星指代不明确时必须澄清，不能擅自改写为比邻星。“恒星→它们如何形成”是集合指代。
+句中“木星比它大吗”的“它”也要继承历史对象与兼容属性。比较后问“质量呢”保留双方。
+“它们”可指上一轮列出的多颗行星或卫星，候选行星仍需标注候选。不能把历史回答当作证据。
 如果上一问请求澄清，当前补充对象时恢复原问题。用户明确切换到新问题时不继承。
 若使用了错误的天体类别（例如木星是恒星），请澄清或纠正概念，不要默默替换意图。
 对于连续“为什么”，保留原检索主题，回答阶段结合原始追问解释原因。
@@ -56,7 +58,7 @@ def classify_question(question, previous="", client=complete, history=None, sess
     if bare in DIRECT_TERMS and not resolution.resolved and not (history and history[-1].get("status") == "clarify"):
         return bare
     candidate = resolution.query
-    independent = not resolution.resolved and standalone_question(bare)
+    independent = independent_turn(bare, history)
     payload = {"question": question, "normalized_question": candidate,
                "previous": "" if independent else previous, "history": [] if independent else (history or [])}
 
@@ -86,7 +88,14 @@ def classify_question(question, previous="", client=complete, history=None, sess
         # black-hole escape question or a clear continuation of that question.
         if neighbour_comparison(rewritten):
             return NEEDS_CLARIFICATION
-        if (independent and entities(rewritten) - entities(normalized)):
+        # A rewrite may rephrase but may not reverse a directed question
+        # or silently replace an explicit physical quantity.
+        names, subject = frame(candidate)
+        if len(names) == 2 and subject and frame(rewritten)[1] != subject:
+            return candidate
+        if entities(normalized) and any(a in normalized and a not in rewritten for a in ATTRIBUTES):
+            return candidate
+        if independent and entities(rewritten) - entities(normalized):
             return candidate
         if (not entities(normalized) <= entities(rewritten)
                 or ("黑洞" in entities(candidate) and LIGHT.search(candidate)

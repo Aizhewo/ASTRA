@@ -19,9 +19,17 @@ const doc = {
 const calls=[];
 let response = {status:'insufficient',answer:'资料不足',sources:[]};
 let failNetwork = false;
-const sandbox={document:doc,window:{scrollTo(){}},fetch:async(p,opts)=>{
-  if(p==='/api/status')return {json:async()=>({documents:13,chunks:85})};
+let pending = false;
+const delayed = [], timers = new Set();
+const sandbox={AbortController,
+  setTimeout(fn,ms){assert.equal(ms,150000); timers.add(fn); return fn;},
+  clearTimeout(fn){timers.delete(fn);},
+  document:doc,window:{scrollTo(){}},fetch:async(p,opts)=>{
+  if(p==='/api/status')return {json:async()=>({documents:30,chunks:152})};
   calls.push(JSON.parse(opts.body));
+  if(pending) return new Promise(resolve=>delayed.push({
+    signal:opts.signal, finish:answer=>resolve({json:async()=>({status:'answered',basis:'model',answer})})
+  }));
   if(failNetwork)throw new Error('simulated outage');
   return {json:async()=>response};
 },console};
@@ -82,5 +90,45 @@ const send = q=>vm.runInContext('send('+JSON.stringify(q)+')',sandbox);
   doc.getElementById('reset').listeners.click();
   await send('地球');
   assert.equal(calls.at(-1).history.length,0);
-  console.log('Frontend regression passed: resolved queries, 10-turn budget, clarification, failed turns, reset, safe Markdown and separate provenance.');
+  assert.match(doc.getElementById('status').textContent,/30 份文档 · 152 个知识片段/);
+  const click=id=>doc.getElementById(id).listeners.click();
+  pending=true;
+  const old=send('过期请求');
+  const before=calls.length;
+  await send('重复发送');
+  assert.equal(calls.length,before);
+  click('reset');
+  assert.ok(delayed[0].signal.aborted);
+  const fresh=send('新对话的问题');
+  delayed[0].finish('不应出现的旧回复');
+  await old;
+  assert.equal(doc.getElementById('send').disabled,true);
+  assert.doesNotMatch(flatten(doc.getElementById('messages')),/旧回复/);
+  assert.equal(calls.at(-1).history.length,0);
+  delayed[1].finish('仅保留此回答');
+  await fresh;
+  const stopped=send('取消的问题');
+  click('stop');
+  assert.ok(delayed[2].signal.aborted);
+  assert.equal(doc.getElementById('question').value,'取消的问题');
+  delayed[2].finish('取消后到达');
+  await stopped;
+  assert.match(flatten(current()),/已停止等待/);
+  const timed=send('慢请求');
+  assert.equal(timers.size,1);
+  [...timers][0]();
+  assert.equal(timers.size,0);
+  assert.ok(delayed[3].signal.aborted);
+  delayed[3].finish('迟到');
+  await timed;
+  assert.match(flatten(current()),/等待超时/);
+  pending=false;
+  await send('继续');
+  assert.deepEqual(calls.at(-1).history.map(t=>t.answer),['仅保留此回答']);
+  assert.equal(timers.size,0);
+  response={status:'answered',basis:'model',answer:'星'.repeat(1499)+'🌙'};
+  await send('边界');
+  await send('下一轮');
+  assert.equal(calls.at(-1).history.at(-1).answer,'星'.repeat(1499));
+  console.log('Frontend regression passed: history, rendering, cancellation, timeouts, reset and stale replies.');
 })().catch(e=>{console.error(e);process.exitCode=1;});

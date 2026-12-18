@@ -31,11 +31,11 @@ NEIGHBOUR_COMPARE = re.compile(
     r"比(?P<possessor>其|它的|它|自己的|附近的)?邻(?:近)?(?:星|行星|天体)"
     r"(?P<tail>(?:更|还|要)?(?:大|小|重|轻|高|低|热|冷)(?:多少|吗|呢|么|一点|很多)?)$")
 NAME_REQUEST = re.compile(
-    r"(?:叫什么(?:名字)?|叫啥|叫什么名称|名称是什么|名字是什么|是哪(?:一)?颗|是哪(?:一)?个|是哪位|是什么名字)")
+    r"(?:叫什么(?:名字)?|叫啥|叫什么名称|名称是什么|名字是什么|是哪(?:一)?颗|是哪(?:一)?个|是哪位|是什么名字|是什么|是哪些|有哪些|有哪几颗|有几颗)")
 FOCUS_REQUEST = re.compile(r"(?:的)?(?:唯一(?:的)?|天然|主要|最大|最近)*"
                            r"(?:卫星|行星|恒星|伴星|宿主星|天体)(?:的)?")
 FOLLOWUP_MARKER = re.compile(r"^(?:那|所以|它|其|这个|这颗|那颗|为什么呢)|"
-                             r"(?:(?:它|其)的|上述|前面|刚才|上一|之前|另一颗|(?<!比)邻星)")
+                             r"(?:它|其(?:的|中|与|相比)|这颗|那颗|两者|二者|上述|前面|刚才|上一|之前|另一颗|(?<!比)邻星)")
 ATTRIBUTES = ("表面温度", "公转周期", "自转周期", "内部结构", "内部构造", "卫星数量",
               "质量", "密度", "温度", "体积", "直径", "半径", "寿命", "年龄", "距离", "磁场", "大气")
 COLLECTIVES = frozenset({"恒星", "行星", "星系", "星团", "星云", "卫星", "矮行星", "系外行星",
@@ -101,32 +101,80 @@ def standalone_question(text):
     return any(raw.startswith(name) or raw.startswith("请问"+name) for name in OBJECTS)
 
 
-def answer_focus(question, answer, previous_names):
-    """Resolve naming/identification answers; avoid treating any mention as focus.
+def independent_turn(question, history):
+    """Share one context policy between the gate and the answer stage."""
+    if history and history[-1].get("status") == "clarify":
+        pending = history[-1]["question"]
+        if normalize_query(question).strip(PUNCT) in DIRECT_TERMS and pending:
+            return False
+    return standalone_question(question)
 
-    A long natural-language answer often begins with a direct identification,
-    then provides supporting explanation with several additional objects.
+
+# These are classes of referents, not facts about which planet has which moons.
+MOONS = {"月球", "火卫一", "火卫二"}
+PLANETS = set(OBJECTS[1:10]) | {"比邻星b", "比邻星c", "比邻星d"}
+STARS = {"太阳", "比邻星", "中子星", "脉冲星"}
+
+
+def answer_focus(question, canonical, answer):
+    """Use original and rewritten identification intent, then scan the whole reply.
+
+    Return only typed, explicitly named objects. A second sentence may contain
+    another candidate. Never promote a numeric claim from history to evidence.
     """
-    if not (NAME_REQUEST.search(question) and FOCUS_REQUEST.search(question)):
-        return "", False
-    answer = normalize_query(answer).replace("*","").replace("`","").strip(PUNCT)
-    if answer in OBJECTS and answer not in previous_names:
-        return answer, True
-    # Stable Earth-Moon relationship, but only when the assistant actually
-    # introduced the Moon as the answer, not for unrelated property questions.
-    if (re.fullmatch(r"(?:请问)?地球(?:的)?(?:唯一(?:的)?|天然)?卫星(?:叫(?:什么(?:名字)?|啥)|(?:的)?(?:名字|名称)是什么|是(?:哪一?颗|哪个))", question)
-            and "月球" in entities(answer)):
-        return "月球", True
-    # Prefer a unique newly named object in the answer's leading direct
-    # identification; if several candidates appear, require model clarification.
-    first = re.split(r"[。！？；\n]", answer, maxsplit=1)[0]
-    introduced = entities(first) - set(previous_names)
-    if len(introduced) == 1 and re.search(r"叫(?:做|作)?|(?:就)?是|名为|称为", first):
-        return next(iter(introduced)), True
-    all_new = entities(answer) - set(previous_names)
-    if len(all_new) == 1:
-        return next(iter(all_new)), False
-    return "", False
+    intent = question + " " + canonical
+    listing = re.search(r"有(?:没有)?(?:系外)?行星|行星系统|有(?:没有)?(?:天然)?卫星", intent)
+    if not (listing or (NAME_REQUEST.search(intent) and FOCUS_REQUEST.search(intent))):
+        return ()
+    if not listing and not entities(intent) and not re.search("最大|最小|最近|最远|最热|最冷|太阳系", intent):
+        return ()
+    answer = re.sub(r"[\s*]+", "", normalize_query(answer).replace(chr(96), ""))
+    if "卫星" in intent:
+        candidates = MOONS
+    elif "行星" in intent:
+        candidates = PLANETS
+    elif re.search("恒星|伴星|宿主星", intent):
+        candidates = STARS
+    else:
+        return ()
+    # Exclude the host, and avoid mistaking other planets used as size units
+    # or examples for members of an extrasolar system.
+    if "比邻星" in entities(intent) and candidates is PLANETS:
+        candidates = {n for n in PLANETS if n.startswith("比邻星")}
+    mentioned = entities(question)
+    names = tuple(n for n in topics(answer) if n in candidates and n not in mentioned)
+    if re.search("最大|最小|最近|最远|最热|最冷", intent):
+        # A unique explicit identification may be followed by comparisons.
+        first = re.split(r"[。!?;,]", answer, maxsplit=1)[0]
+        direct = [n for n in names if (first.startswith(n) or "是"+n in first)
+                  and not re.search(r"(?:不是|并非)" + re.escape(n), first)]
+        if len(direct) == 1:
+            return tuple(direct)
+    if len(names) == 1 and re.search(r"(?:不是|并非|不包括)" + re.escape(names[0]), answer):
+        return ()
+    return names
+
+
+def compared_attribute(tail, previous):
+    """A specific predicate supersedes incompatible earlier properties."""
+    explicit = next((a for a in ATTRIBUTES if a in tail), "")
+    if explicit:
+        return explicit
+    for cues, attr in (("重轻", "质量"), ("冷热", "温度"), ("远近", "距离")):
+        if re.search("[" + cues + "](?:多少|得多|很多|一些|吗|呢|啊|么)?$", tail):
+            return attr
+    if re.search(r"[快慢强弱]", tail):
+        return ""
+    return previous
+
+
+def comparison_query(subject, tail, previous):
+    attr = compared_attribute(tail, previous)
+    return subject + ("的"+attr if attr else "") + tail
+
+
+EMBEDDED = re.compile(r"^(?P<subject>"+_COMPARE_TARGET+r")(?P<attr>的(?:质量|温度|密度|直径|半径|体积))?"
+                      r"(?P<link>比|和|与|离|距)它(?!们)(?P<tail>.*)$")
 
 
 def recent_queries(history, previous):
@@ -149,8 +197,6 @@ def resolve_context(normalized, previous="", history=None):
     """Resolve a clear local antecedent before domain classification."""
     raw = normalized.strip(PUNCT)
     short = LEAD.sub("", raw, count=1).strip(PUNCT)
-    # A named target may be outside our small vocabulary (e.g. 比邻星).
-    # In that case let the model use the raw history instead of guessing.
     latest = history[-1] if history else {"question": previous}
     model_context = bool(latest.get("question") and
                          latest.get("status") not in ("refused", "invalid", "clarify")
@@ -174,20 +220,14 @@ def resolve_context(normalized, previous="", history=None):
     recent = recent_queries(history, previous)
     last = recent[0] if recent else ""
     names, primary = frame(last)
-    # A naming question can establish a new focus, even if the generated
-    # explanation also mentions the original parent and other bodies.
-    focus_certain = False
+    focus = ()
     if last and latest.get("status", "answered") == "answered":
-        focus, focus_certain = answer_focus(last, latest.get("answer", ""), names)
+        focus = answer_focus(normalize_query(latest["question"]), last, latest.get("answer", ""))
         if focus:
-            names, primary = (focus,), focus
-        elif NAME_REQUEST.search(last) and FOCUS_REQUEST.search(last):
-            # More than one possible answer referent: do not default to the parent.
-            introduced = entities(normalize_query(latest.get("answer", ""))) - set(names)
-            if len(introduced) > 1:
-                names, primary = tuple(sorted(introduced)), ""
+            names, primary = focus, focus[0] if len(focus) == 1 else ""
+    focus_certain = len(focus) == 1
     pair = names if len(names) == 2 else ()
-    if len(names) == 1 and not pair:
+    if len(names) == 1 and not focus:
         for earlier in recent[1:]:
             other, _ = frame(earlier)
             if len(other) != 1:
@@ -211,6 +251,17 @@ def resolve_context(normalized, previous="", history=None):
         last_attr = next((a for cues, a in ((("多热", "多冷", "更热", "更冷"), "温度"),
                              (("多重", "更重", "更轻"), "质量")) if any(c in last for c in cues)), "")
 
+    embedded = EMBEDDED.fullmatch(short)
+    if embedded:
+        other = embedded["subject"]
+        if not primary or primary == other:
+            return unresolved()
+        tail = embedded["link"] + primary + embedded["tail"]
+        if embedded["link"] == "比" and COMPARE.fullmatch(tail):
+            return changed(comparison_query(other, tail, (embedded["attr"] or "").lstrip("的") or last_attr),
+                           certain=True)
+        return changed(other + (embedded["attr"] or "") + tail, certain=True)
+
     # Preserve the grammatical subject of a repeated mechanism question.
     if (last and OMITTED_ESCAPE.match(short) and not (entities(short) - entities(last))
             and BLACK_HOLE_ESCAPE.search(last)):
@@ -226,13 +277,7 @@ def resolve_context(normalized, previous="", history=None):
     if COMPARE.fullmatch(short):
         targets = topics(short)
         if primary and targets and primary not in targets:
-            # Keep the earlier physical quantity unless the new question
-            # states another one (e.g. "比木星的体积大吗").
-            attr = next((a for a in ATTRIBUTES if a in short), last_attr)
-            if (any(c in short for c in ("更热", "更冷", "热吗", "冷吗", "重吗", "轻吗", "远吗", "近吗"))
-                    and not any(a in short for a in ATTRIBUTES)):
-                attr = ""
-            return changed(primary + ("的"+attr if attr else "") + short, certain=True)
+            return changed(comparison_query(primary, short, last_attr), certain=True)
         return unresolved()
 
     pronoun = PRONOUN.match(short)
@@ -243,6 +288,8 @@ def resolve_context(normalized, previous="", history=None):
         if ("恒星" in pronoun[1] and primary in PERSONAL_PLANETS
                 or "行星" in pronoun[1] and primary in {"太阳", "比邻星", "黑洞", "中子星"}):
             return Resolution(normalized)
+        if plural and len(names) >= 2:
+            return changed("、".join(names) + short[pronoun.end():], certain=True)
         if plural and primary in COLLECTIVES and len(names) == 1 and pronoun[1] == "它们":
             return changed(primary + short[pronoun.end():])
         referent = "和".join(pair) if plural and pair else primary if not plural else ""
@@ -253,9 +300,10 @@ def resolve_context(normalized, previous="", history=None):
             # A direct follow-up explicitly states an attribute; only inherit
             # an omitted one in an actual comparative construction.
             tail = short[pronoun.end():]
-            if not plural and COMPARE.fullmatch(tail) and last_attr and not any(a in tail for a in ATTRIBUTES):
-                proposed = referent + "的" + last_attr + tail
-            return changed(proposed, certain=focus_certain)
+            if not plural and COMPARE.fullmatch(tail):
+                return changed(comparison_query(referent, tail, last_attr), certain=True)
+            named_system = primary in STARS and re.fullmatch(r"有(?:没有)?(?:系外)?行星(?:吗|呢)?", tail)
+            return changed(proposed, certain=focus_certain or bool(named_system))
         return unresolved()
 
     if PAIR.match(short) and not topics(short):
@@ -273,6 +321,8 @@ def resolve_context(normalized, previous="", history=None):
     # Narrow property fragments only. Never prepend an astronomy subject to
     # arbitrary commands, explicit new subjects, or general everyday questions.
     if PROPERTY.fullmatch(short):
+        if len(names) >= 2 and any(a in short for a in ATTRIBUTES):
+            return changed("和".join(names) + "的" + short.lstrip("的"), certain=True)
         if primary:
             return changed(primary + ("的" if not short.startswith("的") and not short.startswith(("多", "有", "会", "能")) else "") + short, certain=focus_certain)
         if len(names) == 2:

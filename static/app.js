@@ -1,7 +1,8 @@
 'use strict';
 const $ = id => document.getElementById(id);
 const messages = $('messages'), welcome = $('welcome'), input = $('question');
-let conversationHistory = [], busy = false;
+let conversationHistory = [], active = null;
+const WAIT_LIMIT_MS = 150000;
 const MAX_HISTORY_TURNS = 10, MAX_HISTORY_ANSWER = 1500, MAX_HISTORY_CHARS = 8000;
 const stateNames = {answered:'已回答', refused:'超出领域', insufficient:'资料不足', error:'请求异常', invalid:'无效输入', clarify:'需要补充'};
 const basisNames = {knowledge_base:'知识库回答',reasoning:'综合推理',mixed:'知识库＋模型补充',model:'模型知识',local:'功能介绍'};
@@ -96,6 +97,10 @@ function renderAnswer(data, target, question = '') {
   }
 }
 // Keep resolved subject chains, even when long answers exhaust the budget.
+function clip(text, limit) {
+  // Avoid leaving half an emoji at a UTF-16 history boundary.
+  return text.slice(0,limit).replace(/[\uD800-\uDBFF]$/, '');
+}
 function trimHistory(turns) {
   const kept=[]; let remaining=MAX_HISTORY_CHARS;
   for (const turn of turns.slice(-MAX_HISTORY_TURNS).reverse()) {
@@ -104,41 +109,67 @@ function trimHistory(turns) {
     remaining-=cost; kept.push({...turn});
   }
   for (const turn of kept) {
-    turn.answer=turn.answer.slice(0,remaining); remaining-=turn.answer.length;
+    turn.answer=clip(turn.answer,remaining); remaining-=turn.answer.length;
   }
   return kept.reverse();
 }
+function release(job) {
+  clearTimeout(job.timer);
+  active = null;
+  $('send').disabled = false;
+  $('send').hidden = false;
+  $('stop').hidden = true;
+}
+function stopWaiting(job, message) {
+  if (!job || job !== active) return;
+  release(job);
+  job.controller.abort();
+  if (message) {
+    renderAnswer({answer:message},job.target);
+    if (!input.value) input.value=job.question;
+    scrollEnd();
+  }
+}
+$('stop').addEventListener('click',()=>stopWaiting(active,'已停止等待，本轮未加入对话记忆。'));
 async function send(question) {
   question = question.trim();
-  if (!question || busy) return;
-  busy = true; $('send').disabled = true; $('reset').disabled = true; input.value='';
+  if (!question || active) return;
+  $('send').disabled = true; $('send').hidden = true; $('stop').hidden = false; input.value='';
   welcome.hidden=true; messages.append(node('article','message user',question));
   const target = node('article','message assistant');
   renderAnswer({answer:'正在判断问题领域并检索知识库…'},target); messages.append(target); scrollEnd();
-  let turn = {question:question.slice(0,1000), status:'error', answer:'', basis:'unknown'};
+  const job = {controller:new AbortController(), target, question};
+  active = job;
+  job.timer = setTimeout(()=>stopWaiting(job,'等待超时，本轮未加入对话记忆。请检查网络或稍后重试。'), WAIT_LIMIT_MS);
+  let turn = {question:clip(question,1000), status:'error', answer:'', basis:'unknown'};
   try {
-    const response = await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},
+    const response = await fetch('/api/chat',{method:'POST',signal:job.controller.signal,headers:{'Content-Type':'application/json'},
       body:JSON.stringify({question,history:conversationHistory})});
     const data = await response.json();
+    if (job !== active) return;
     renderAnswer(data.answer ? data : {status:'error',answer:data.error || '请求失败。'},target,question);
     if (data.status==='answered' && typeof data.answer==='string') {
       const answer = data.answer + (data.supplement ? '\n模型知识补充（未经核验）：'+data.supplement : '');
-      turn = {...turn,status:'answered',answer:answer.slice(0,MAX_HISTORY_ANSWER),basis:data.basis};
+      turn = {...turn,status:'answered',answer:clip(answer,MAX_HISTORY_ANSWER),basis:data.basis};
     } else if (['refused','insufficient','invalid','clarify'].includes(data.status)) {
       turn.status = data.status;
     }
     if (['answered','insufficient','error'].includes(turn.status) && typeof data.query==='string'
         && data.query.trim() && data.query.length<=1000 && data.query!==turn.question) turn.query=data.query;
-  } catch { renderAnswer({status:'error',answer:'无法连接本地服务，请确认 Termux 中 ASTRA 正在运行。'},target); }
-  finally {
-    // The question is useful context even when its answer failed.
-    conversationHistory.push(turn);
-    conversationHistory = trimHistory(conversationHistory);
-    busy=false; $('send').disabled=false; $('reset').disabled=false; scrollEnd();
+  } catch {
+    if (job === active) renderAnswer({status:'error',answer:'无法连接本地服务，请确认 Termux 中 ASTRA 正在运行。'},target);
+  } finally {
+    // Cancellation, reset and late replies must not mutate the next request.
+    if (job === active) {
+      conversationHistory.push(turn);
+      conversationHistory = trimHistory(conversationHistory);
+      release(job);
+      scrollEnd();
+    }
   }
 }
 $('composer').addEventListener('submit',e=>{e.preventDefault();send(input.value);});
 document.querySelectorAll('[data-question]').forEach(btn=>btn.addEventListener('click',()=>send(btn.dataset.question)));
-$('reset').addEventListener('click',()=>{if(busy)return;conversationHistory=[];messages.replaceChildren();welcome.hidden=false;input.value='';window.scrollTo(0,0);});
+$('reset').addEventListener('click',()=>{stopWaiting(active);conversationHistory=[];messages.replaceChildren();welcome.hidden=false;input.value='';window.scrollTo(0,0);});
 fetch('/api/status').then(r=>r.json()).then(s=>{$('status').textContent=s.documents+' 份文档 · '+s.chunks+' 个知识片段';})
 .catch(()=>{$('status').textContent='知识库状态不可用';});

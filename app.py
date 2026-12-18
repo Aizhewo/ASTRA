@@ -1,5 +1,6 @@
 """Local-only browser interface; run with python app.py."""
 import json
+from threading import BoundedSemaphore
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from config import HOST, PORT, ROOT, MAX_REQUEST_BYTES
 from agent import Astra
@@ -9,7 +10,13 @@ ASSETS = {"/": ("templates/index.html", "text/html; charset=utf-8"),
           "/static/app.js": ("static/app.js", "text/javascript; charset=utf-8")}
 
 def make_handler(astra):
+    # Aborting fetch cannot recall a running model request. Leave space for
+    # one immediate replacement, but bound abandoned work across tabs.
+    slots = BoundedSemaphore(2)
+
     class Handler(BaseHTTPRequestHandler):
+        timeout = 15
+
         def send_content(self, status, content, content_type):
             self.send_response(status)
             self.send_header("Content-Type", content_type)
@@ -17,8 +24,12 @@ def make_handler(astra):
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Content-Security-Policy", "default-src 'self'; style-src 'self'; script-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
-            self.end_headers()
-            self.wfile.write(content)
+            try:
+                self.end_headers()
+                self.wfile.write(content)
+            except (BrokenPipeError, ConnectionResetError):
+                # The phone closed the tab or stopped waiting.
+                self.close_connection = True
         def send_json(self, status, data):
             self.send_content(status, json.dumps(data, ensure_ascii=False).encode("utf-8"),
                               "application/json; charset=utf-8")
@@ -49,11 +60,18 @@ def make_handler(astra):
                 if not 0 < length <= MAX_REQUEST_BYTES:
                     raise ValueError
                 data = json.loads(self.rfile.read(length))
+                # Reject lone UTF-16 surrogates before model or HTTP encoding.
+                json.dumps(data, ensure_ascii=False).encode("utf-8")
                 if not isinstance(data, dict):
                     raise ValueError
-            except (ValueError, UnicodeError):
+            except (ValueError, RecursionError):
                 return self.send_json(400, {"error":"请求格式或长度不正确"})
-            response = astra.ask(data.get("question"), data.get("previous", ""), data.get("history"))
+            if not slots.acquire(blocking=False):
+                return self.send_json(503, {"error": "仍有请求正在处理，请稍后再试。"})
+            try:
+                response = astra.ask(data.get("question"), data.get("previous", ""), data.get("history"))
+            finally:
+                slots.release()
             return self.send_json(400 if response["status"] == "invalid" else 200, response)
         def log_message(self, format, *args):
             # Do not log user queries or credentials.

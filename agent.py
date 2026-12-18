@@ -3,8 +3,9 @@ import unicodedata
 import re
 from classifier import classify_question, NEEDS_CLARIFICATION
 from llm import complete, LLMError, LLMFormatError, StructuredSession, parse_object
-from retriever import Retriever, normalize_query, entities, OBJECTS
-from conversation import neighbour_comparison, standalone_question
+from retriever import Retriever
+from evidence import check_evidence
+from conversation import neighbour_comparison, independent_turn
 from config import MAX_QUESTION, MAX_HISTORY_TURNS, MAX_HISTORY_ANSWER, MAX_HISTORY_CHARS
 
 REFUSAL = "抱歉，我是 ASTRA · 星知，只回答天文学相关问题。你可以询问行星、恒星、星系、黑洞或天文观测。"
@@ -28,6 +29,7 @@ IDENTITY_TERMS = frozenset({
 def identity_question(question):
     text = unicodedata.normalize("NFKC", question).casefold()
     text = re.sub(r"\s+", "", text).strip("?!。！？，、")
+    text = re.sub(r"^(?:你好|您好|嗨)[,！!。]?", "", text)
     text = re.sub(r"^(?:请问|请)", "", text)
     text = re.sub(r"^(?:astra[·・]?星知|星知)[,，、:：]?", "", text)
     text = re.sub(r"[呀啊呢]+$", "", text)
@@ -135,66 +137,6 @@ def clean_history(history):
 
 UNVERIFIED_MARKER = re.compile(r"未经(?:本地)?知识库核验|未经过(?:本地)?知识库核验|模型知识补充|部分内容(?:来自|基于)模型")
 INLINE_SOURCE = re.compile(r"(?<![a-z0-9])K\d{3,}(?![a-z0-9])|https?://", re.I)
-# Limited direct-count validation. "唯一的天然卫星" is equivalent to "1颗天然卫星".
-# No claim that this validates free-form scientific facts or numeric deductions.
-SATELLITE_COUNT = re.compile(r"([0-9]+|[零一二两三四五六七八九十]+)\s*颗(?:天然)?卫星")
-CN_COUNT = {"零":0, "一":1, "二":2, "两":2, "三":3, "四":4, "五":5, "六":6,
-            "七":7, "八":8, "九":9, "十":10}
-
-def satellite_counts(text):
-    result = set()
-    for token in SATELLITE_COUNT.findall(text):
-        if token.isascii():
-            # Avoid unbounded integer conversion of malformed model output.
-            if len(token) <= 8:
-                result.add(int(token))
-        elif token in CN_COUNT:
-            result.add(CN_COUNT[token])
-        elif token.count("十") == 1:
-            tens, ones = token.split("十")
-            if tens in ("", *CN_COUNT) and ones in ("", *CN_COUNT):
-                result.add(10 * CN_COUNT.get(tens, 1) + CN_COUNT.get(ones, 0))
-    if "唯一的天然卫星" in text:
-        result.add(1)
-    return result
-
-
-
-# Reject redundant large-unit mass expressions regardless of declared basis.
-# Scientific notation is safer than ambiguous Chinese myriad-unit conversion.
-LARGE_MASS_UNIT = re.compile(r"(?:\d[\d,.]*|[一二三四五六七八九十])\s*[万亿兆京垓秭穰沟涧正载]{1,8}\s*(?:千克|公斤|kg)", re.I)
-# Narrow guard for the observed b/c/d day-year confusion. Check affirmative
-# period statements only; do not purport to fact-check every number.
-PERIOD = re.compile(r"(?:公转(?:周期|一周)|轨道周期|绕(?:恒星|比邻星|宿主星)(?:运行)?一周)"
-                    r"[^。！？；\n0-9]{0,12}(\d+(?:\.\d+)?)\s*(?:个)?(?:地球)?(天|日|年)")
-
-PROPERTY_SUBJECT = re.compile(r"^(?:请问)?("+"|".join(map(re.escape, sorted(OBJECTS, key=len, reverse=True)))+
-                              r")(?:的)?(?:平均|赤道|表面)?(直径|半径|质量|密度|温度|公转周期|自转周期)")
-def check_science_notation(text, query):
-    if LARGE_MASS_UNIT.search(text):
-        raise LLMFormatError("大质量须用科学计数法和标准单位。")
-    # Split sentences and table rows to avoid applying b's period to c.
-    normalized = normalize_query(text.replace("*", "").replace("`", ""))
-    requested = PROPERTY_SUBJECT.match(normalize_query(query))
-    offered = PROPERTY_SUBJECT.match(normalized.strip())
-    if (requested and offered and len(entities(query)) == 1
-            and offered[2] == requested[2] and offered[1] != requested[1]):
-        raise LLMFormatError("答复的物理量主体与用户问题不一致。")
-    for clause in re.split(r"[。！？；\n]", normalized):
-        names = entities(clause) & {"比邻星b", "比邻星c", "比邻星d"}
-        if not names:
-            names = entities(query) & {"比邻星b", "比邻星c", "比邻星d"}
-        if len(names) != 1:
-            continue
-        name = next(iter(names))
-        for match in PERIOD.finditer(clause):
-            if re.search(r"不是|并非|错误|误写", clause[max(0,match.start()-8):match.end()]):
-                continue
-            value, unit = float(match[1]), match[2]
-            if ((name == "比邻星c" and unit in ("天","日") and 4 <= value <= 6)
-                    or (name in ("比邻星b","比邻星d") and unit == "年" and 4 <= value <= 12)):
-                raise LLMFormatError("比邻星行星的公转周期单位混淆。")
-
 def validate_answer(raw, hits, query):
     data = parse_object(raw)
     status = data.get("status")
@@ -215,23 +157,16 @@ def validate_answer(raw, hits, query):
             or (basis != "model" and not ids)
             or (basis != "mixed" and supplement.strip())):
         raise LLMFormatError("回答或来源字段不符合约定。")
-    check_science_notation(answer+"\n"+supplement, query)
-    # A response explicitly admitting unverified material in its cited body
-    # cannot honestly be marked grounded. Keep the answer but discard all
-    # attribution; never guess which sentences a citation supports.
-    # A direct count must appear in the selected evidence. Derived counts
-    # belong in reasoning. Reject unsupported cited counts, using the same
-    # bounded recovery budget instead of silently presenting them as facts.
-    if basis == "knowledge_base" and not satellite_counts(answer) <= satellite_counts(
-            "\n".join(by_id[i].text for i in ids)):
-        raise LLMFormatError("引用资料未支持答复中的卫星数量。")
+    cited = [by_id[i] for i in dict.fromkeys(ids)]
+    check_evidence(query, answer, supplement, basis, hits, cited)
+    # A body admitting unverified material cannot keep its citations.
     if basis != "model" and (UNVERIFIED_MARKER.search(answer)
                              or (basis == "mixed" and not supplement.strip())):
         combined = answer.strip()
         if supplement.strip():
             combined += "\n\n" + supplement.strip()
         return result("answered", combined, basis="model", query=query)
-    return result("answered", answer.strip(), [by_id[i].citation() for i in dict.fromkeys(ids)],
+    return result("answered", answer.strip(), [chunk.citation() for chunk in cited],
                   basis, supplement.strip(), query)
 
 
@@ -269,7 +204,7 @@ class Astra:
                         for c in hits]
             # A standalone question needs no earlier, unrelated topics.
             # Preserve history for follow-ups and clarification restoration.
-            independent = standalone_question(question) and not (history and history[-1].get("status") == "clarify")
+            independent = independent_turn(question, history)
             payload = {"question": question, "query": query, "previous": "" if independent else previous,
                        "history": [] if independent else history, "evidence": evidence}
             return session.request(SYSTEM, payload, lambda raw: validate_answer(raw, hits, query),
