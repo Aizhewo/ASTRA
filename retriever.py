@@ -36,6 +36,8 @@ REVERSE_TYPO_RE = re.compile(r"(" + PLANET_RE + r")比进行(?=更|还|冷|热|�
 
 # Query triggers and evidence phrases need not be identical. These are
 # retrieval hints, not facts and not a substitute for the answer model.
+BLACK_HOLE_ESCAPE = re.compile(r"逃(?:不出|不掉|不脱|不了|逸|离|出|脱)|无法离开|不能离开|无法出去|不能出去")
+ESCAPE_EVIDENCE = ("事件视界", "逃逸", "信号无法传给", "因果边界")
 SIZE_EVIDENCE = ("更大", "更小", "最大", "最小", "第二大", "大小", "体积", "直径", "半径", "尺寸")
 TOPICS = (
     (("内部构造", "内部结构", "内部组成", "地核", "地幔", "地壳", "构造"),
@@ -230,6 +232,11 @@ class Retriever:
         lead = ordered_targets[0] if ordered_targets else None
         tokens = query_tokens(query)
         topics = [evidence for triggers, evidence in TOPICS if contains_any(query, triggers)]
+        # Conversational wording such as “光逃不出黑洞” refers to the
+        # event-horizon explanation, even when no bigram matches “逃逸”.
+        if "黑洞" in targets and BLACK_HOLE_ESCAPE.search(query):
+            if ESCAPE_EVIDENCE not in topics:
+                topics.append(ESCAPE_EVIDENCE)
         residual = OBJECT_RE.sub(lambda m: " " if m.group() in targets else m.group(), query)
         if comparison:
             residual = COMPARE_FILLER.sub(" ", residual)
@@ -296,6 +303,8 @@ class Retriever:
                         score += 5.0
             if topics:
                 score += 3.0 * topic_hits
+                if ESCAPE_EVIDENCE in topics and "逃逸" in passage:
+                    score += 5.0
                 score += sum(contains_any(self.leaves[i], p) for p in topics)
                 # A causal question favors passages that signal an explanation.
                 if contains_any(query, ("为什么", "为何", "原因")) and contains_any(

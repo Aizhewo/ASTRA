@@ -4,12 +4,62 @@ const messages = $('messages'), welcome = $('welcome'), input = $('question');
 let conversationHistory = [], busy = false;
 const MAX_HISTORY_TURNS = 4, MAX_HISTORY_ANSWER = 1500;
 const stateNames = {answered:'已回答', refused:'超出领域', insufficient:'资料不足', error:'请求异常', invalid:'无效输入'};
-const basisNames = {knowledge_base:'知识库回答',reasoning:'综合推理',mixed:'知识库＋模型补充',model:'模型知识'};
+const basisNames = {knowledge_base:'知识库回答',reasoning:'综合推理',mixed:'知识库＋模型补充',model:'模型知识',local:'功能介绍'};
 function node(tag, cls, text) {
   const el = document.createElement(tag);
   if (cls) el.className = cls;
   if (text !== undefined) el.textContent = text;
   return el;
+}
+// Limited Markdown, built only from text and allow-listed DOM elements.
+// No innerHTML, arbitrary URLs, raw HTML or executable content.
+function appendInline(parent, text) {
+  const pattern = /\*\*([^*\n]+)\*\*|__([^_\n]+)__|`([^`\n]+)`/g;
+  let pos = 0;
+  for (const match of text.matchAll(pattern)) {
+    if (match.index > pos) parent.append(node('span','',text.slice(pos,match.index)));
+    parent.append(node(match[3] !== undefined ? 'code' : 'strong','',match[1] ?? match[2] ?? match[3]));
+    pos = match.index + match[0].length;
+  }
+  if (pos < text.length) parent.append(node('span','',text.slice(pos)));
+}
+function markdown(text) {
+  const root = node('div','answer markdown');
+  const lines = String(text || '').replace(/\r\n?/g,'\n').split('\n');
+  let paragraph = [], list = null, fenced = null;
+  function flush() {
+    if (paragraph.length) {
+      const el = node('p','');
+      appendInline(el,paragraph.join('\n'));
+      root.append(el); paragraph = [];
+    }
+  }
+  for (const line of lines) {
+    if (fenced !== null) {
+      if (/^\s*```\s*$/.test(line)) { root.append(node('pre','',fenced.join('\n'))); fenced = null; }
+      else fenced.push(line);
+      continue;
+    }
+    if (/^\s*```[^`]*$/.test(line)) { flush(); list=null; fenced=[]; continue; }
+    const heading = /^\s*#{1,6}\s+(.+)$/.exec(line);
+    const item = /^\s*([-+*]|\d+[.)、])\s+(.+)$/.exec(line);
+    if (heading) {
+      flush(); list=null;
+      const el=node('h3',''); appendInline(el,heading[1]); root.append(el);
+    } else if (item) {
+      flush();
+      const tag = /^\d/.test(item[1]) ? 'ol' : 'ul';
+      if (!list || list.tagName.toLowerCase() !== tag) { list=node(tag,'');root.append(list); }
+      const li=node('li','');appendInline(li,item[2]);list.append(li);
+    } else if (!line.trim()) {
+      flush(); list=null;
+    } else {
+      list=null; paragraph.push(line);
+    }
+  }
+  if (fenced !== null) root.append(node('pre','',fenced.join('\n')));
+  flush();
+  return root;
 }
 function scrollEnd(){ window.scrollTo({top:document.body.scrollHeight,behavior:'smooth'}); }
 function renderAnswer(data, target, question = '') {
@@ -25,15 +75,15 @@ function renderAnswer(data, target, question = '') {
     target.append(node('p','interpretation','理解为：'+data.query));
   }
   if (data.basis === 'model') target.append(node('p','unverified','以下为模型知识，未经本地知识库核验。'));
-  target.append(node('div','answer',data.answer || '未收到回答。'));
+  target.append(markdown(data.answer || '未收到回答。'));
   if (data.basis === 'mixed' && data.supplement) {
     const supplement = node('section','supplement');
-    supplement.append(node('h3','','模型知识补充 · 未经本地知识库核验'),node('div','answer',data.supplement));
+    supplement.append(node('h3','','模型知识补充 · 未经本地知识库核验'),markdown(data.supplement));
     target.append(supplement);
   }
   if (data.sources?.length) {
     const details = node('details','sources');
-    details.append(node('summary','', '知识库引用 · '+data.sources.length+' 个片段'));
+    details.append(node('summary','', '知识库引用 · '+data.sources.length+' 个片段'),node('p','muted','模型选择的本地资料，引用与答案的事实对应仍需核验。'));
     for (const s of data.sources) {
       const item = node('div','source');
       if (typeof s.url === 'string' && s.url.startsWith('https://')) {
@@ -52,18 +102,25 @@ async function send(question) {
   welcome.hidden=true; messages.append(node('article','message user',question));
   const target = node('article','message assistant');
   renderAnswer({answer:'正在判断问题领域并检索知识库…'},target); messages.append(target); scrollEnd();
+  let turn = {question:question.slice(0,1000), status:'error', answer:'', basis:'unknown'};
   try {
     const response = await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({question,history:conversationHistory})});
     const data = await response.json();
     renderAnswer(data.answer ? data : {status:'error',answer:data.error || '请求失败。'},target,question);
-    if (data.status==='answered') {
+    if (data.status==='answered' && typeof data.answer==='string') {
       const answer = data.answer + (data.supplement ? '\n模型知识补充（未经核验）：'+data.supplement : '');
-      conversationHistory.push({question:question.slice(0,1000),answer:answer.slice(0,MAX_HISTORY_ANSWER),basis:data.basis});
-      conversationHistory = conversationHistory.slice(-MAX_HISTORY_TURNS);
+      turn = {...turn,status:'answered',answer:answer.slice(0,MAX_HISTORY_ANSWER),basis:data.basis};
+    } else if (['refused','insufficient','invalid'].includes(data.status)) {
+      turn.status = data.status;
     }
   } catch { renderAnswer({status:'error',answer:'无法连接本地服务，请确认 Termux 中 ASTRA 正在运行。'},target); }
-  finally { busy=false; $('send').disabled=false; $('reset').disabled=false; scrollEnd(); }
+  finally {
+    // The question is useful context even when its answer failed.
+    conversationHistory.push(turn);
+    conversationHistory = conversationHistory.slice(-MAX_HISTORY_TURNS);
+    busy=false; $('send').disabled=false; $('reset').disabled=false; scrollEnd();
+  }
 }
 $('composer').addEventListener('submit',e=>{e.preventDefault();send(input.value);});
 document.querySelectorAll('[data-question]').forEach(btn=>btn.addEventListener('click',()=>send(btn.dataset.question)));

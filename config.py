@@ -20,8 +20,8 @@ def get_api_key():
     if not key:
         try:
             key = KEY_FILE.read_text(encoding="utf-8").strip()
-        except OSError:
+        except (OSError, UnicodeError):
             raise RuntimeError("未配置 DeepSeek API Key，请检查本地密钥文件。") from None
-    if not key.startswith("sk-") or any(c.isspace() for c in key):
+    if not key.startswith("sk-") or not key.isascii() or any(not c.isprintable() or c.isspace() for c in key):
         raise RuntimeError("DeepSeek API Key 格式不正确。")
     return key

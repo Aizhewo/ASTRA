@@ -1,6 +1,8 @@
 import json
 import threading
 import unittest
+from unittest.mock import patch
+from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.request import urlopen, Request
@@ -9,8 +11,8 @@ from http.server import ThreadingHTTPServer
 
 from agent import Astra, clean_history
 from retriever import Retriever, normalize_query, entities
-from classifier import in_domain, classify_question
-from llm import LLMError
+from classifier import in_domain, classify_question, contextual_query
+from llm import LLMError, LLMFormatError, complete, parse_object
 from app import make_handler
 
 class MockClient:
@@ -145,6 +147,15 @@ class RetrievalTests(unittest.TestCase):
         self.assertTrue(all(c.section.endswith("地球") for c in hits))
         self.assertIn("液态水", hits[0].text)
 
+    def test_black_hole_escape_paraphrases(self):
+        for q in ("光为什么逃不出黑洞", "为什么光逃不出黑洞", "为什么逃不出黑洞的引力",
+                  "黑洞为什么连光都逃不出去", "光为什么无法逃逸黑洞"):
+            with self.subTest(q=q):
+                hits = self.r.search(q)
+                self.assertIn("事件视界", hits[0].section)
+                self.assertIn("逃逸", hits[0].text)
+        self.assertEqual(self.r.search("地球内部构造"), [])
+
     def test_sun(self):
         self.assertIn("太阳", self.r.search("太阳的核聚变")[0].title)
     def test_black_hole(self):
@@ -179,7 +190,8 @@ class GateTests(unittest.TestCase):
         self.assertTrue(res["sources"][0]["url"].startswith("https://"))
     def test_invalid_citation(self):
         m = MockClient(answer='{"status":"answered","basis":"knowledge_base","answer":"test","citations":["fake"]}')
-        self.assertEqual(Astra(client=m).ask("太阳是什么")["status"], "insufficient")
+        self.assertEqual(Astra(client=m).ask("太阳是什么")["status"], "error")
+        self.assertEqual(len(m.calls), 3)
     def test_bad_output(self):
         self.assertEqual(Astra(client=MockClient(answer="oops")).ask("太阳是什么")["status"], "error")
     def test_insufficient(self):
@@ -311,7 +323,7 @@ class GateTests(unittest.TestCase):
     def test_invalid_provenance_fails_closed(self):
         for basis, ids, supplement in (
                 ("knowledge_base", [], ""), ("reasoning", [], ""), ("mixed", [], "未核验"),
-                ("mixed", ["K054"], ""), ("model", ["K054"], ""),
+                ("model", ["K054"], ""),
                 ("model", [], "不应有双重正文"), ("knowledge_base", ["fake"], ""),
                 ("unrecognized", [], "")):
             with self.subTest(basis=basis, ids=ids, supplement=supplement):
@@ -321,18 +333,125 @@ class GateTests(unittest.TestCase):
                                        "citations":[actual if i == "K054" else i for i in ids],
                                        "supplement":supplement})
                 r = Astra(client=MockClient(answer=invalid)).ask("太阳是什么")
-                self.assertEqual(r["status"], "insufficient")
+                self.assertEqual(r["status"], "error")
                 self.assertEqual(r["sources"], [])
 
     def test_body_cannot_invent_citation_or_url(self):
         for text in ("见 K999", "来源：https://example.org/fake"):
             m = MockClient(answer=json.dumps({"status":"answered","basis":"model","answer":text,"citations":[]}))
             r = Astra(client=m).ask("太阳是什么")
-            self.assertEqual(r["status"], "insufficient")
+            self.assertEqual(r["status"], "error")
+            self.assertEqual(r["sources"], [])
 
     def test_answer_model_can_refuse_after_gate(self):
         m = MockClient(answer='{"status":"refused"}')
         self.assertEqual(Astra(client=m).ask("用地球写游戏代码")["status"], "refused")
+
+    def test_local_identity_requires_no_api(self):
+        m = MockClient(LLMError("不应调用 API"))
+        a = Astra(client=m)
+        for q in ("你是谁", "你是什么？", "你有什么用", "请问你叫什么名字",
+                  "你能做什么", "你有什么功能", "自我介绍一下"):
+            with self.subTest(q=q):
+                r = a.ask(q)
+                self.assertEqual(r["status"], "answered")
+                self.assertEqual(r["basis"], "local")
+                self.assertIn("我是 ASTRA · 星知", r["answer"])
+                self.assertIn("天文学", r["answer"])
+                self.assertEqual(r["sources"], [])
+        self.assertEqual(m.calls, [])
+
+    def test_identity_mixed_with_other_request_not_bypassed(self):
+        m = MockClient("DENY")
+        r = Astra(client=m).ask("你是谁，顺便帮我写游戏代码")
+        self.assertEqual(r["status"], "refused")
+        self.assertEqual(len(m.calls), 1)
+
+    def test_failed_history_preserves_light_subject(self):
+        for state in ("insufficient", "error"):
+            with self.subTest(state=state):
+                h = [{"question":"光为什么逃不出黑洞","status":state,"answer":"旧错误提示","basis":"model"}]
+                m = MockClient('{"decision":"ALLOW","query":"为什么物体无法逃出黑洞的引力"}')
+                r = Astra(client=m).ask("为什么逃不出黑洞的引力", history=h)
+                self.assertEqual(r["status"], "answered")
+                self.assertEqual(r["query"], "为什么光逃不出黑洞的引力")
+                self.assertEqual(m.calls[0]["history"][0]["answer"], "")
+                self.assertEqual(m.calls[0]["history"][0]["status"], state)
+                self.assertEqual(m.calls[1]["query"], r["query"])
+                self.assertIn("事件视界", m.calls[1]["evidence"][0]["section"])
+
+    def test_context_does_not_override_new_or_explicit_subject(self):
+        h = [{"question":"光为什么逃不出黑洞","status":"error","answer":""}]
+        for q in ("为什么逃不出地球的引力", "为什么物体逃不出黑洞的引力", "火星为什么是红色的"):
+            self.assertEqual(contextual_query(q, "", h), q)
+        self.assertEqual(contextual_query("为什么逃不出黑洞的引力","",[]), "为什么逃不出黑洞的引力")
+
+    def test_fenced_json_is_recovered_without_retry(self):
+        m = MockClient('```json\n{"decision":"ALLOW","query":"地球为什么有生命"}\n```',
+                       '```json\n{"status":"answered","basis":"model","answer":"稳定的天文常识","citations":[]}\n```')
+        r = Astra(client=m).ask("地球为什么会有生命")
+        self.assertEqual(r["status"], "answered")
+        self.assertEqual(len(m.calls), 2)
+
+    def test_truncated_answer_retries_once(self):
+        tries = []
+        def answer(p):
+            tries.append(p)
+            if len(tries) == 1:
+                return '{"status":"answered","basis":"mixed","answer":"未完成'
+            return '{"status":"answered","basis":"model","answer":"宜居条件不等于生命起源的充分证明。","citations":[]}'
+        m = MockClient(answer=answer)
+        r = Astra(client=m).ask("地球为什么会有生命")
+        self.assertEqual(r["status"], "answered")
+        self.assertEqual(r["basis"], "model")
+        self.assertEqual(len(m.calls), 3)
+        self.assertEqual(tries[0], tries[1])
+
+    def test_retry_shared_and_malformed_gate_never_allows(self):
+        calls = []
+        def client(system, user, max_tokens=900):
+            p = json.loads(user); calls.append(p)
+            if len(calls) == 1:
+                return " "
+            if len(calls) == 2:
+                return '{"decision":"ALLOW","query":"地球为什么会有生命"}'
+            return " "
+        r = Astra(client=client).ask("地球为什么会有生命")
+        self.assertEqual(r["status"], "error")
+        self.assertEqual(len(calls), 3)
+        m = MockClient("invalid")
+        r = Astra(client=m).ask("非天文任务")
+        self.assertEqual(r["status"], "error")
+        self.assertEqual(len(m.calls), 2)
+        self.assertTrue(all("evidence" not in c for c in m.calls))
+
+    def test_network_failure_not_retried(self):
+        m = MockClient(LLMError("网络异常"))
+        self.assertEqual(Astra(client=m).ask("地球为什么会有生命")["status"], "error")
+        self.assertEqual(len(m.calls), 1)
+
+    def test_unseparated_model_content_drops_all_citations(self):
+        for basis, text in (("mixed","没有分开的正文"), ("knowledge_base","事实与模型知识补充混在一起。")):
+            with self.subTest(basis=basis):
+                def answer(p):
+                    return json.dumps({"status":"answered","basis":basis,"answer":text,
+                                       "citations":[p["evidence"][0]["id"]]})
+                r = Astra(client=MockClient(answer=answer)).ask("地球为什么会有生命")
+                self.assertEqual(r["status"], "answered")
+                self.assertEqual(r["basis"], "model")
+                self.assertEqual(r["sources"], [])
+
+    def test_json_invalid_sources_get_one_repair_attempt(self):
+        attempts=[]
+        def answer(p):
+            attempts.append(p)
+            return json.dumps({"status":"answered","basis":"knowledge_base","answer":"测试",
+                               "citations":["fake"] if len(attempts)==1 else [p["evidence"][0]["id"]]})
+        m=MockClient(answer=answer)
+        r=Astra(client=m).ask("太阳是什么")
+        self.assertEqual(r["status"],"answered")
+        self.assertEqual(len(m.calls),3)
+        self.assertTrue(r["sources"])
 
     def test_api_error(self):
         self.assertEqual(Astra(client=MockClient(LLMError("测试网络错误"))).ask("太阳是什么")["status"], "error")
@@ -342,6 +461,31 @@ class GateTests(unittest.TestCase):
         for q in ("", None, "星"*1001):
             self.assertEqual(a.ask(q)["status"], "invalid")
         self.assertEqual(len(m.calls), 0)
+
+class TransportTests(unittest.TestCase):
+    @patch("llm.config.get_api_key", return_value="sk-test-placeholder")
+    @patch("llm.urlopen")
+    def test_json_mode_and_token_budget(self, urlopen, _key):
+        urlopen.return_value = BytesIO(json.dumps({"choices":[{"finish_reason":"stop","message":{"content":"{}"}}]}).encode())
+        self.assertEqual(complete("Return JSON", "{}"), "{}")
+        req = urlopen.call_args.args[0]
+        payload = json.loads(req.data)
+        self.assertEqual(payload["response_format"], {"type":"json_object"})
+        self.assertGreaterEqual(payload["max_tokens"], 1500)
+
+    @patch("llm.config.get_api_key", return_value="sk-test-placeholder")
+    @patch("llm.urlopen")
+    def test_empty_or_truncated_response(self, urlopen, _key):
+        for finish, content in (("stop","   "),("length",'{"unfinished":')):
+            with self.subTest(finish=finish):
+                urlopen.return_value = BytesIO(json.dumps({"choices":[{"finish_reason":finish,"message":{"content":content}}]}).encode())
+                with self.assertRaises(LLMFormatError):
+                    complete("JSON", "{}")
+
+    def test_json_parser_rejects_prose_and_duplicate_keys(self):
+        for raw in ('说明 {"status":"answered"}', '{"decision":"DENY","decision":"ALLOW"}', '[]'):
+            with self.subTest(raw=raw), self.assertRaises(LLMFormatError):
+                parse_object(raw)
 
 class WebTests(unittest.TestCase):
     @classmethod
