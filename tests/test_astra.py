@@ -8,7 +8,7 @@ from urllib.error import HTTPError
 from http.server import ThreadingHTTPServer
 
 from agent import Astra
-from retriever import Retriever
+from retriever import Retriever, normalize_query, entities
 from classifier import in_domain
 from llm import LLMError
 from app import make_handler
@@ -38,7 +38,80 @@ class RetrievalTests(unittest.TestCase):
         self.assertGreaterEqual(self.r.document_count, 12)
         self.assertGreater(len(self.r.chunks), self.r.document_count)
     def test_planet(self):
-        self.assertIn("金星", self.r.search("为什么金星比水星更热？")[0].text)
+        hits = self.r.search("为什么金星比水星更热？")
+        self.assertIn("金星", hits[0].section)
+        self.assertIn("温室效应", hits[0].text)
+        self.assertTrue(any(c.section.endswith("水星") for c in hits[:3]))
+        self.assertFalse(any("所有行星都有卫星" in c.section for c in hits))
+
+    def test_comparison_typo(self):
+        expected = self.r.search("为什么金星比水星更热？")
+        self.assertEqual(self.r.search("为什么进行比水星更热？"), expected)
+        hits = self.r.search("水星比进行更冷吗")
+        self.assertTrue(any("温室效应" in c.text for c in hits))
+
+    def test_typo_does_not_change_verbs(self):
+        self.assertEqual(normalize_query("太阳如何进行核聚变"), "太阳如何进行核聚变")
+        self.assertEqual(normalize_query("进行比较"), "进行比较")
+        self.assertIn("太阳", self.r.search("太阳如何进行核聚变")[0].title)
+
+    def test_entity_boundaries_and_alias(self):
+        self.assertEqual(entities("太阳系、地球日、地球年"), set())
+        self.assertEqual(self.r.search("ＶＥＮＵＳ 的温度"), self.r.search("金星的温度"))
+        self.assertEqual(self.r.search("月亮是什么"), self.r.search("月球是什么"))
+
+    def test_missing_object_property(self):
+        for q in ("地球内部构造", "地球的内部结构", "火星的地核", "土星的温度"):
+            with self.subTest(q=q):
+                self.assertEqual(self.r.search(q), [])
+
+    def test_existing_object_property(self):
+        hits = self.r.search("太阳的内部结构")
+        self.assertTrue(hits)
+        self.assertTrue(all(c.title == "太阳" for c in hits))
+        self.assertTrue(any("核心区" in c.section for c in hits))
+        self.assertIn("冰巨行星", self.r.search("海王星内部结构")[0].section)
+
+    def test_new_knowledge_retrieved(self):
+        # Missing evidence is not a hard-coded refusal: adding a relevant
+        # Markdown section makes the same question retrievable.
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "太阳.md").write_text("# 太阳\n## 内部结构\n太阳内部主要分为三个区域。", encoding="utf-8")
+            self.assertEqual(Retriever(root).search("地球内部构造"), [])
+            (root / "地球.md").write_text("# 地球\n## 内部结构\n地球具有地壳、地幔和地核。", encoding="utf-8")
+            hits = Retriever(root).search("地球内部构造")
+            self.assertEqual([c.title for c in hits], ["地球"])
+
+    def test_table_does_not_mix_objects(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "行星对比.md"
+            path.write_text("# 行星对比\n| 地球 | 有生命 |\n| 金星 | 表面温度很高 |", encoding="utf-8")
+            self.assertEqual(Retriever(tmp).search("地球温度"), [])
+            self.assertTrue(Retriever(tmp).search("金星温度"))
+
+    def test_cross_disciplinary_evidence(self):
+        hits = self.r.search("地球有生命的几个天文条件是什么？")
+        self.assertIn("地球", hits[0].section)
+        self.assertIn("液态水", hits[0].text)
+
+    def test_distance_pair(self):
+        hits = self.r.search("地球和太阳之间的距离")
+        self.assertTrue(hits)
+        self.assertTrue(all("1.496亿千米" in c.text or "1.5亿千米" in c.text for c in hits))
+
+    def test_topic_not_generic_question_words(self):
+        hits = self.r.search("为什么会发生日食")
+        self.assertEqual(hits[0].section.rsplit(" / ", 1)[-1], "日食")
+        self.assertTrue(all("日食" in c.section + c.text or "日月食" in c.section for c in hits))
+        self.assertIn("暗物质", self.r.search("什么是暗物质")[0].section)
+
+    def test_general_definition_and_limit(self):
+        self.assertIn("基本介绍", self.r.search("太阳是什么", limit=1)[0].section)
+        self.assertEqual(self.r.search("太阳", limit=0), [])
+        self.assertEqual(self.r.search("太阳", limit=-1), [])
+        self.assertEqual(self.r.search("请问什么呢"), [])
+
     def test_sun(self):
         self.assertIn("太阳", self.r.search("太阳的核聚变")[0].title)
     def test_black_hole(self):
@@ -84,6 +157,19 @@ class GateTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             self.assertEqual(Astra(retriever=Retriever(Path(tmp)),client=m).ask("太阳是什么")["status"], "insufficient")
         self.assertEqual(len(m.calls), 1)
+    def test_missing_grounding_stops_generation(self):
+        m = MockClient()
+        answer = Astra(client=m).ask("地球内部构造")
+        self.assertEqual(answer["status"], "insufficient")
+        self.assertEqual(len(m.calls), 1)
+
+    def test_corrected_query_evidence(self):
+        m = MockClient()
+        self.assertEqual(Astra(client=m).ask("为什么进行比水星更热？")["status"], "answered")
+        evidence = m.calls[1]["evidence"]
+        self.assertIn("温室效应", evidence[0]["text"])
+        self.assertTrue(any("水星" in c["section"] for c in evidence))
+
     def test_api_error(self):
         self.assertEqual(Astra(client=MockClient(LLMError("测试网络错误"))).ask("太阳是什么")["status"], "error")
     def test_invalid_question(self):
