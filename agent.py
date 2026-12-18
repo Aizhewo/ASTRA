@@ -20,7 +20,7 @@ IDENTITY_TERMS = frozenset({
     "你有哪些功能", "你有什么能力", "你擅长什么", "你的名字是什么", "你是什么智能体", "你能做什么", "你可以做什么", "你会做什么", "你能干什么", "你可以干什么",
     "你能帮我什么", "你能帮我做什么", "你能为我做什么", "你可以提供什么帮助", "你可以帮我什么", "你能帮助我什么", "你可以帮助我什么", "你能回答什么问题",
     "你能回答哪些问题", "你的功能是什么", "你的作用是什么", "你的用途是什么", "你是什么助手",
-    "介绍你自己", "介绍一下你自己", "介绍一下自己", "自我介绍", "自我介绍一下",
+    "你主要负责什么", "你负责什么", "你主要做什么", "你有哪些用途", "你是做什么的", "能不能介绍一下你自己", "我可以问你哪些方面的问题", "你可以帮我学习天文学吗", "介绍你自己", "介绍一下你自己", "介绍一下自己", "自我介绍", "自我介绍一下",
 })
 
 
@@ -28,6 +28,8 @@ def identity_question(question):
     text = unicodedata.normalize("NFKC", question).casefold()
     text = re.sub(r"\s+", "", text).strip("?!。！？，、")
     text = re.sub(r"^(?:请问|请)", "", text)
+    text = re.sub(r"^(?:astra[·・]?星知|星知)[,，、:：]?", "", text)
+    text = re.sub(r"[呀啊呢]+$", "", text)
     return text in IDENTITY_TERMS
 SYSTEM = """你是 ASTRA · 星知，严谨、清晰的天文学科普助手。
 只回答天文学科学问题（包括行星科学、天体生物学及相关跨学科内容）。
@@ -38,7 +40,10 @@ query 是供检索的规范化问法，不得替代对原始 question 真实意�
 合理处理输入法错字；若有重大歧义，不要强行猜测。
 history 和 previous 仅帮助理解追问、代词和比较对象，不是经核验的知识依据。
 history 的 question 是原始提问，query 是上轮补全的独立问法；按会话顺序联系理解。
-当前 query 若已明确补全省略主语，应按其对象顺序和比较方向回答；
+当前 query 若已明确补全省略主语，应按其对象顺序、物理量和比较方向回答；
+当前 question 若是“为什么呢”，用 query 检索主题并解释上一轮结论的原因。
+上一轮请求澄清、当前补充对象时，回答补全后的完整问题。
+历史回答只用于理解指代，不把其中未经核验的事实作为证据。
 例如“地球”后问“比木星大吗”，答案应比较地球是否比木星大，而不是介绍木星。
 若用户明确切换话题，以当前问题为准。不要凭空补充未指定的对象。
 失败轮次的用户原问题仍是上下文；如果上一问关于光逃不出黑洞，当前继续追问为什么逃不出，
@@ -47,6 +52,8 @@ history 的 question 是原始提问，query 是上轮补全的独立问法；�
 若多个片段分别描述木星最大、土星第二大，可以直接推导木星更大；
 若有部分支持，可回答已知事实并用模型自身的可靠天文常识补充成因或背景。
 无相关资料时仍尽力用自身知识回答稳定的天文科学常识，明确标明未经本地知识库核验。
+引用之前检查正文每个重要事实是否被所选片段支持；比较数值时检查同一物理量、单位和观测口径。
+数值若只能由所引片段计算，使用 reasoning 并说明推导。若只检索到比较的一方，不能把其余事实当作本地知识。
 不得将模型记忆、历史回答或猜测冒充知识库事实；不得编造来源、引用 ID、观测数据或精度。
 无联网核验能力，不编造实时天象、最新发现、精确观测记录或研究结论；
 无法给出任何有意义且可靠的科学解释时才返回 insufficient。
@@ -122,6 +129,29 @@ def clean_history(history):
 
 UNVERIFIED_MARKER = re.compile(r"未经(?:本地)?知识库核验|未经过(?:本地)?知识库核验|模型知识补充|部分内容(?:来自|基于)模型")
 INLINE_SOURCE = re.compile(r"(?<![a-z0-9])K\d{3,}(?![a-z0-9])|https?://", re.I)
+# Limited direct-count validation. "唯一的天然卫星" is equivalent to "1颗天然卫星".
+# No claim that this validates free-form scientific facts or numeric deductions.
+SATELLITE_COUNT = re.compile(r"([0-9]+|[零一二两三四五六七八九十]+)\s*颗(?:天然)?卫星")
+CN_COUNT = {"零":0, "一":1, "二":2, "两":2, "三":3, "四":4, "五":5, "六":6,
+            "七":7, "八":8, "九":9, "十":10}
+
+def satellite_counts(text):
+    result = set()
+    for token in SATELLITE_COUNT.findall(text):
+        if token.isascii():
+            # Avoid unbounded integer conversion of malformed model output.
+            if len(token) <= 8:
+                result.add(int(token))
+        elif token in CN_COUNT:
+            result.add(CN_COUNT[token])
+        elif token.count("十") == 1:
+            tens, ones = token.split("十")
+            if tens in ("", *CN_COUNT) and ones in ("", *CN_COUNT):
+                result.add(10 * CN_COUNT.get(tens, 1) + CN_COUNT.get(ones, 0))
+    if "唯一的天然卫星" in text:
+        result.add(1)
+    return result
+
 
 
 def validate_answer(raw, hits, query):
@@ -147,6 +177,12 @@ def validate_answer(raw, hits, query):
     # A response explicitly admitting unverified material in its cited body
     # cannot honestly be marked grounded. Keep the answer but discard all
     # attribution; never guess which sentences a citation supports.
+    # A direct count must appear in the selected evidence. Derived counts
+    # belong in reasoning. Reject unsupported cited counts, using the same
+    # bounded recovery budget instead of silently presenting them as facts.
+    if basis == "knowledge_base" and not satellite_counts(answer) <= satellite_counts(
+            "\n".join(by_id[i].text for i in ids)):
+        raise LLMFormatError("引用资料未支持答复中的卫星数量。")
     if basis != "model" and (UNVERIFIED_MARKER.search(answer)
                              or (basis == "mixed" and not supplement.strip())):
         combined = answer.strip()

@@ -45,7 +45,7 @@ class StructuredSession:
         self.remaining = 1
 
     def request(self, system, payload, validator, max_tokens, stage):
-        user = json.dumps(payload, ensure_ascii=True)
+        user = json.dumps(payload, ensure_ascii=False)
         while True:
             try:
                 return validator(self.client(system, user, max_tokens=max_tokens))

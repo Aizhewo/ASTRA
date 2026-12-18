@@ -15,11 +15,11 @@ STOP = {"什么", "怎么", "为什么", "为何", "是否", "如何", "请问",
 # Longest-match phrases prevent interpreting 太阳系 or 地球日 as object mentions.
 # This vocabulary is intentionally small and can grow with the knowledge base.
 OBJECTS = ("太阳", "水星", "金星", "地球", "火星", "木星", "土星", "天王星",
-           "海王星", "冥王星", "月球", "银河系", "仙女座星系", "黑洞", "中子星", "脉冲星")
+           "海王星", "冥王星", "月球", "银河系", "仙女座星系", "黑洞", "中子星", "脉冲星", "比邻星b", "比邻星", "南门二")
 ALIASES = {"月亮": "月球", "mercury": "水星", "venus": "金星", "earth": "地球",
            "mars": "火星", "jupiter": "木星", "saturn": "土星", "uranus": "天王星",
            "neptune": "海王星", "pluto": "冥王星", "moon": "月球", "sun": "太阳",
-           "milky way": "银河系", "black hole": "黑洞", "neutron star": "中子星"}
+           "milky way": "银河系", "black hole": "黑洞", "neutron star": "中子星", "proxima centauri b": "比邻星b", "proxima centauri": "比邻星", "proxima b": "比邻星b", "半人马座α星": "南门二"}
 NON_OBJECTS = ("太阳系", "地球日", "地球年", "地球式")
 OBJECT_RE = re.compile("|".join(
     re.escape(word) for word in sorted((*OBJECTS, *NON_OBJECTS), key=len, reverse=True)
@@ -65,6 +65,9 @@ TOPICS = (
     (("暗能量",), ("暗能量",)),
     (("宇宙微波背景", "cmb"), ("宇宙微波背景", "微波背景", "cmb")),
     (("事件视界",), ("事件视界",)),
+    (("密度",), ("密度",)),
+    (("自转周期", "自转一周", "自转速度"), ("自转周期", "自转一周")),
+    (("形成", "起源", "诞生"), ("形成", "起源", "诞生", "凝聚", "吸积")),
     (("质量", "多重", "更重", "最重"), ("质量", "更重", "最重", "更轻", "最轻")),
     (("更大", "更小", "最大", "最小", "大小", "体积", "直径", "半径", "尺寸"),
      SIZE_EVIDENCE),
@@ -88,6 +91,9 @@ def normalize(text):
 
 
 def normalize_query(text):
+    # "有几颗月亮" asks for moons in general, not multiple copies of our Moon.
+    text = unicodedata.normalize("NFKC", text).casefold()
+    text = re.sub(r"((?:几|多少|多|[一二两三四五六七八九十0-9]+)颗)月亮", r"\1天然卫星", text)
     text = normalize(text)
     text = TYPO_RE.sub("金星", text)
     return REVERSE_TYPO_RE.sub(r"\1比金星", text)
@@ -129,7 +135,11 @@ def primary_subject(chunk, leaf):
     if name in OBJECTS:
         return {name}
     title = normalize(chunk.title).strip()
-    return {title} if title in OBJECTS else set()
+    if title in OBJECTS:
+        return {title}
+    # Named property document, not an arbitrary incidental mention.
+    prefix = re.fullmatch(r"(" + "|".join(map(re.escape, OBJECTS)) + r")(?:内部结构|内部构造|参数)", title)
+    return {prefix[1]} if prefix else set()
 
 
 @dataclass(frozen=True)
@@ -168,6 +178,7 @@ def load_chunks(root=KNOWLEDGE_DIR):
         # Treat headings as chunk boundaries; skip navigation/reference sections.
         headers = []
         section = title
+        section_url = url
         body = []
         def flush():
             content = "\n".join(body).strip()
@@ -178,7 +189,7 @@ def load_chunks(root=KNOWLEDGE_DIR):
                 piece = content[start:start+720].strip()
                 if piece:
                     result.append(Chunk(f"K{len(result)+1:03}", title, section,
-                                        path.relative_to(root).as_posix(), url, piece))
+                                        path.relative_to(root).as_posix(), section_url, piece))
                 if start+720 >= len(content):
                     break
         for line in text.splitlines():
@@ -190,8 +201,13 @@ def load_chunks(root=KNOWLEDGE_DIR):
                 headers = [(n, name) for n, name in headers if n < level]
                 headers.append((level, match.group(2).strip()))
                 section = " / ".join(name for n, name in headers)
+                section_url = url
             else:
-                body.append(line)
+                source = re.fullmatch(r"\s*<!--\s*source_url:\s*(https://[^\s<>]+)\s*-->\s*", line)
+                if source:
+                    section_url = source[1]
+                else:
+                    body.append(line)
         flush()
     return result
 
@@ -221,12 +237,12 @@ class Retriever:
     def search(self, query, limit=5):
         if limit <= 0:
             return []
-        query = normalize_query(query)
+        query = re.sub(r"(?:(?:,|，)请解释原因)+$", "", normalize_query(query))
         targets = entities(query)
         ordered_targets = list(dict.fromkeys(m.group() for m in OBJECT_RE.finditer(query)
                                              if m.group() in targets))
         comparison = len(targets) > 1 and contains_any(
-            query, ("比", "区别", "差异", "不同", "相同", "一样", "哪个", "哪颗", "谁"))
+            OBJECT_RE.sub(" ", query), ("比", "区别", "差异", "不同", "相同", "一样", "哪个", "哪颗", "谁"))
         # Order is meaningful for comparisons ("A 比 B ..."): prefer A's
         # evidence without excluding B's independent relevant section.
         lead = ordered_targets[0] if ordered_targets else None
@@ -261,12 +277,21 @@ class Retriever:
             named = targets & self.mentions[i]
             if targets and not named:
                 continue
-            if pair_distance and not targets <= named:
-                continue
+            if pair_distance:
+                if not targets <= named:
+                    continue
+                actual_distance = any(
+                    targets <= names and re.search(r"距离|相距|距|离", unit)
+                    and re.search(r"[0-9][0-9.,]*\s*(?:万|亿)?\s*(?:千米|公里|光年|天文单位|秒差距|au)", unit)
+                    for unit, names in self.units[i])
+                if not actual_distance:
+                    continue
             if subject and targets and not (targets & subject):
                 # A different object may still be a genuine comparison;
                 # require a local mention of the requested topic in that case.
-                if not topics or len(targets) > 1:
+                single_property = contains_any(query, ("质量", "密度", "直径", "半径", "温度",
+                    "多热", "多冷", "多重", "几颗", "多少颗", "内部构造", "内部结构", "地核", "地幔", "地壳"))
+                if not topics or len(targets) > 1 or single_property:
                     continue
             passage = self.leaves[i] + "\n" + self.bodies[i]
             topic_hits = sum(contains_any(passage, phrases) for phrases in topics)
@@ -306,6 +331,9 @@ class Retriever:
                 if ESCAPE_EVIDENCE in topics and "逃逸" in passage:
                     score += 5.0
                 score += sum(contains_any(self.leaves[i], p) for p in topics)
+                if subject & targets and re.search(r"\d", passage):
+                    if any(contains_any(self.leaves[i], p) for p in topics):
+                        score += 4.0
                 # A causal question favors passages that signal an explanation.
                 if contains_any(query, ("为什么", "为何", "原因")) and contains_any(
                         self.bodies[i], ("因为", "导致", "因此", "造成", "使其", "所以")):
@@ -320,9 +348,11 @@ class Retriever:
         if query.strip(" ?？。!！") in OBJECTS:
             own = [i for _, i in scored if targets & self.subjects[i]]
             if own:
-                return [self.chunks[i] for i in own[:limit]]
+                introductions = [i for i in own if self.leaves[i].endswith(query.strip(" ?？。!！"))
+                                 or contains_any(self.leaves[i], ("基本介绍", "基本特征", "定义"))]
+                return [self.chunks[i] for i in (introductions or own)[:limit]]
         ranking = [i for _, i in scored]
-        if comparison and not pair_distance:
+        if (comparison or (len(targets) > 1 and topics)) and not pair_distance:
             # Reserve one eligible, directly scoped chunk per compared object
             # before filling remaining slots. Never bypass property filtering.
             reserved = []

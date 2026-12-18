@@ -2,7 +2,7 @@
 from llm import complete, StructuredSession, parse_object, LLMFormatError
 from config import MAX_QUESTION
 from retriever import normalize_query, entities, BLACK_HOLE_ESCAPE
-from conversation import DIRECT_TERMS, LIGHT, resolve_context
+from conversation import DIRECT_TERMS, LIGHT, resolve_context, ATTRIBUTES
 
 NEEDS_CLARIFICATION = object()
 
@@ -21,7 +21,13 @@ history 中的 query 是上一轮独立问法，question 是原句；结合两�
 history 包括回答失败的提问，失败不代表话题终止。优先继承最近明确且相关的讨论主体。
 本地 normalized_question 可能已经补全了主语，例如：
 地球 → “比木星大吗”应理解为“地球比木星大吗”；木星 → “比地球大吗”则相反。
-“地球”→“它的质量呢”→“比木星大吗”：最近讨论主体仍是地球。
+“地球”→“它的质量呢”→“比木星大吗”：问的是地球的质量是否比木星大，必须保留质量属性。
+上一轮回答可能引入新主体，例如“地球的天然卫星叫什么”答“月球”，下一轮“它多大”可能指月球。
+normalized_question 只是候选，若原句与回答历史明确支持另一指代，修正候选，不要机械继承。
+“比邻星是什么”是独立的天文问题，不是比较句。“恒星→它们如何形成”是集合指代。
+如果上一问请求澄清，当前补充对象时恢复原问题。用户明确切换到新问题时不继承。
+若使用了错误的天体类别（例如木星是恒星），请澄清或纠正概念，不要默默替换意图。
+对于连续“为什么”，保留原检索主题，回答阶段结合原始追问解释原因。
 这些合理追问必须允许，不能因为原句只有一个比较对象而拒绝。
 如果省略指代无法可靠确定、或上一轮讨论两个对象而不知“它”指哪个，返回 CLARIFY；
 无历史时的“比木星大吗”“它有多热”也应澄清，而非视作领域外问题。
@@ -44,9 +50,9 @@ def classify_question(question, previous="", client=complete, history=None, sess
     """Return a retrieval query, clarification sentinel, or None for denial."""
     normalized = normalize_query(question).strip()
     bare = normalized.strip(" \t\r\n?!。！？，、")
-    if bare in DIRECT_TERMS:
-        return bare
     resolution = resolve_context(normalized, previous, history)
+    if bare in DIRECT_TERMS and not resolution.resolved and not (history and history[-1].get("status") == "clarify"):
+        return bare
     candidate = resolution.query
     payload = {"question": question, "normalized_question": candidate,
                "previous": previous, "history": history or []}
@@ -69,15 +75,21 @@ def classify_question(question, previous="", client=complete, history=None, sess
             raise LLMFormatError("缺少有效的检索问法。")
         rewritten = normalize_query(query).strip()
         # Clear local resolutions preserve subject and comparison direction.
-        if resolution.resolved:
+        if resolution.certain:
             return candidate
         if resolution.ambiguous:
             return NEEDS_CLARIFICATION
         # Keep all explicitly named subjects, including the light in a
         # black-hole escape question or a clear continuation of that question.
-        if (not entities(candidate) <= entities(rewritten)
+        if (not entities(normalized) <= entities(rewritten)
                 or ("黑洞" in entities(candidate) and LIGHT.search(candidate)
                     and BLACK_HOLE_ESCAPE.search(candidate) and not LIGHT.search(rewritten))):
+            return candidate
+        # Soft local suggestions can be refined using the preceding answer.
+        # Do not accept a purported standalone rewrite that still consists
+        # of the original unresolved pronoun or drops an explicit quantity.
+        if resolution.resolved and (rewritten == normalized or
+                not all(a in rewritten for a in ATTRIBUTES if a in normalized)):
             return candidate
         return rewritten
 

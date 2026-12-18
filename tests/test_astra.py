@@ -48,7 +48,7 @@ class RetrievalTests(unittest.TestCase):
         hits = self.r.search("为什么金星比水星更热？")
         self.assertIn("金星", hits[0].section)
         self.assertIn("温室效应", hits[0].text)
-        self.assertTrue(any(c.section.endswith("水星") for c in hits[:3]))
+        self.assertTrue(any("水星" in c.section and "摄氏度" in c.text for c in hits[:3]))
         self.assertFalse(any("所有行星都有卫星" in c.section for c in hits))
 
     def test_comparison_typo(self):
@@ -68,7 +68,7 @@ class RetrievalTests(unittest.TestCase):
         self.assertEqual(self.r.search("月亮是什么"), self.r.search("月球是什么"))
 
     def test_missing_object_property(self):
-        for q in ("地球内部构造", "地球的内部结构", "火星的地核", "土星的温度"):
+        for q in ("火星的地核", "木星的地壳", "木星的海洋深度"):
             with self.subTest(q=q):
                 self.assertEqual(self.r.search(q), [])
 
@@ -125,22 +125,28 @@ class RetrievalTests(unittest.TestCase):
             with self.subTest(q=q):
                 hits = self.r.search(q)
                 self.assertGreaterEqual(len(hits), 2)
-                sections = {c.section.rsplit(" / ", 1)[-1]: c.text for c in hits[:2]}
-                jupiter = next((text for section, text in sections.items() if section.endswith("木星")), "")
-                saturn = next((text for section, text in sections.items() if section.endswith("土星")), "")
-                self.assertIn("最大的行星", jupiter)
-                self.assertIn("第二大的行星", saturn)
+                self.assertTrue(all(any(name in c.section for c in hits[:2]) for name in ("木星", "土星")))
+                if "区别" not in q:
+                    self.assertTrue(any("142984" in c.text for c in hits if c.title == "木星"))
+                    self.assertTrue(any("120536" in c.text for c in hits if c.title == "土星"))
+                else:
+                    self.assertTrue(any("最大的行星" in c.text for c in hits))
+                    self.assertTrue(any("第二大的行星" in c.text for c in hits))
         mass = self.r.search("为什么木星的质量比土星大")
-        self.assertTrue(any("质量超过太阳系其他七颗行星质量的总和" in c.text for c in mass))
+        self.assertTrue(any("1898 × 10^24" in c.text for c in mass))
 
     def test_comparison_retrieval_respects_property(self):
-        self.assertEqual(self.r.search("木星和土星的温度"), [])
-        self.assertEqual(self.r.search("木星和土星哪个温度更大"), [])
+        for q in ("木星和土星的温度", "木星和土星哪个温度更大"):
+            hits = self.r.search(q)
+            self.assertTrue(any("-110 摄氏度" in c.text for c in hits))
+            self.assertTrue(any("-140 摄氏度" in c.text for c in hits))
         mass = self.r.search("木星和土星哪个质量更大")
         self.assertTrue(mass)
         self.assertTrue(all("质量" in c.text + c.section for c in mass))
-        self.assertEqual(self.r.search("地球和火星内部构造"), [])
-        self.assertEqual(self.r.search("木星是如何形成的"), [])
+        hits = self.r.search("地球和火星内部构造")
+        self.assertTrue(hits)
+        self.assertTrue(all("地球" in c.title and "火星" not in c.text for c in hits))
+        self.assertIn("巨行星形成", self.r.search("木星是如何形成的")[0].section)
 
     def test_bare_earth_scoped(self):
         hits = self.r.search("地球")
@@ -155,7 +161,7 @@ class RetrievalTests(unittest.TestCase):
                 hits = self.r.search(q)
                 self.assertIn("事件视界", hits[0].section)
                 self.assertIn("逃逸", hits[0].text)
-        self.assertEqual(self.r.search("地球内部构造"), [])
+        self.assertTrue(all("地球" in c.title for c in self.r.search("地球内部构造")))
 
     def test_sun(self):
         self.assertIn("太阳", self.r.search("太阳的核聚变")[0].title)
@@ -168,6 +174,140 @@ class RetrievalTests(unittest.TestCase):
         self.assertEqual(self.r.search("qzxv9999"), [])
     def test_reference_removed(self):
         self.assertTrue(all("参考资料" not in c.section and "关键词" not in c.section for c in self.r.chunks))
+
+class FifthRoundRetrievalTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.r = Retriever()
+
+    def test_corpus_size_and_new_grounding(self):
+        self.assertGreaterEqual(self.r.document_count, 30)
+        self.assertGreaterEqual(len(self.r.chunks), 140)
+        for q, expected in (
+            ("地球内部结构","地壳"), ("地球为什么有生命","液态水"),
+            ("木星是如何形成的","吸积"), ("比邻星是什么","4.25光年"),
+            ("比邻星b","11个地球日"), ("土星的温度","-140 摄氏度"),
+            ("地球的质量","5.97 × 10^24"), ("视差法","视差")):
+            with self.subTest(q=q):
+                self.assertTrue(any(expected in c.text for c in self.r.search(q)))
+
+    def test_distance_both_directions(self):
+        for q in ("地球和月球的距离","月球和地球相距多远"):
+            hits = self.r.search(q)
+            self.assertTrue(hits)
+            self.assertTrue(all("38.4万千米" in c.text or "384400千米" in c.text for c in hits))
+        self.assertTrue(any("7.785亿千米" in c.text for c in self.r.search("太阳和木星的距离")))
+
+    def test_moon_count_and_section_sources(self):
+        self.assertEqual(normalize_query("地球有几颗月亮"), "地球有几颗天然卫星")
+        self.assertTrue(any("唯一的天然卫星" in c.text for c in self.r.search("地球有几颗月亮")))
+        for q, url in (("暗能量","dark-energy"),("彗星","comets/facts"),("光年","glossary")):
+            with self.subTest(q=q):
+                self.assertIn(url, self.r.search(q)[0].url)
+
+    def test_quantities_both_sides(self):
+        for q, a, b in (("地球的质量比木星大吗","5.97 × 10^24","1898 × 10^24"),
+                       ("金星的温度比水星高吗","464 摄氏度","167 摄氏度")):
+            body = "\n".join(c.text for c in self.r.search(q)[:3])
+            self.assertIn(a,body)
+            self.assertIn(b,body)
+
+
+class FifthRoundConversationTests(unittest.TestCase):
+    def test_proxima_standalone_and_topic_switch(self):
+        for h in ([], [{"question":"木星","answer":"木星简介","basis":"model"}]):
+            for q in ("比邻星", "比邻星是什么", "比邻星离地球多远"):
+                with self.subTest(q=q):
+                    m = MockClient()
+                    r = Astra(client=m).ask(q, history=h)
+                    self.assertEqual(r["status"],"answered")
+                    self.assertEqual(r["query"],q)
+                    self.assertTrue(any("比邻星" in c["section"] for c in m.calls[-1]["evidence"]))
+
+    def test_answer_introduces_referent(self):
+        h = [{"question":"地球的卫星叫什么","answer":"月球。","basis":"model"}]
+        for gate in ("ALLOW", '{"decision":"ALLOW","query":"月球的直径是多少"}'):
+            r = Astra(client=MockClient(gate)).ask("它的直径呢",history=h)
+            self.assertIn("月球",r["query"])
+            self.assertNotIn("地球",r["query"])
+
+    def test_clarification_restores_question(self):
+        m = MockClient('{"decision":"CLARIFY"}')
+        a = Astra(client=m)
+        r=a.ask("比木星大吗")
+        self.assertEqual(r["status"],"clarify")
+        h=[{"question":"比木星大吗","answer":"","status":"clarify"}]
+        m.classification="ALLOW"
+        r=a.ask("地球",history=h)
+        self.assertEqual(r["query"],"地球比木星大吗")
+        self.assertTrue(any("142984" in c["text"] for c in m.calls[-1]["evidence"]))
+        self.assertTrue(any("12756" in c["text"] for c in m.calls[-1]["evidence"]))
+        m.classification="DENY"
+        self.assertEqual(a.ask("地球",history=h)["status"],"refused")
+
+    def test_why_reuses_evidence_and_avoids_growth(self):
+        m = MockClient()
+        a = Astra(client=m)
+        history=[{"question":"地球比木星大吗","answer":"木星较大","basis":"model"}]
+        for _ in range(3):
+            r=a.ask("为什么呢",history=history)
+            self.assertEqual(r["query"],"地球比木星大吗")
+            self.assertTrue(m.calls[-1]["evidence"])
+            history.append({"question":"为什么呢","query":r["query"],"answer":r["answer"],"status":"answered"})
+
+    def test_group_and_mechanism(self):
+        for a,b,expected in (("恒星","它们怎么形成","恒星怎么形成"),
+                             ("光为什么逃不出黑洞","为什么逃不出","为什么光逃不出黑洞"),
+                             ("地球的质量是多少","比木星大吗","地球的质量比木星大吗"),
+                             ("木星的密度是多少","土星呢","土星的密度是多少")):
+            with self.subTest(q=b):
+                m = MockClient()
+                r=Astra(client=m).ask(b,history=[{"question":a,"answer":"介绍","basis":"model"}])
+                self.assertEqual(r["query"],expected)
+                self.assertTrue(m.calls[-1]["evidence"])
+
+    def test_identity_and_non_astronomy(self):
+        for q in ("你主要负责什么","星知，你是做什么的？","能不能介绍一下你自己"):
+            m=MockClient("DENY")
+            r=Astra(client=m).ask(q)
+            self.assertEqual(r["basis"],"local")
+            self.assertEqual(m.calls,[])
+        m=MockClient("DENY")
+        self.assertEqual(Astra(client=m).ask("你主要负责什么，顺便帮我写代码")["status"],"refused")
+
+    def test_citation_count_mismatch_requires_recovery(self):
+        def fake(p):
+            evidence=next(c for c in p["evidence"] if "唯一的天然卫星" in c["text"])
+            return json.dumps({"status":"answered","basis":"knowledge_base",
+                               "answer":"地球有三颗天然卫星。","citations":[evidence["id"]]})
+        m=MockClient(answer=fake)
+        r=Astra(client=m).ask("地球有几颗天然卫星")
+        self.assertEqual(r["status"],"error")
+        self.assertEqual(r["sources"],[])
+        self.assertEqual(len(m.calls),3)
+        seen=[]
+        def recover(p):
+            seen.append(p)
+            raw=fake(p)
+            if len(seen)==1:
+                return raw
+            data=json.loads(raw)
+            data["answer"]=data["answer"].replace("三颗","一颗")
+            return json.dumps(data)
+        r=Astra(client=MockClient(answer=recover)).ask("地球有几颗天然卫星")
+        self.assertEqual(r["basis"],"knowledge_base")
+        self.assertTrue(r["sources"])
+        self.assertIn("一颗",r["answer"])
+
+    def test_chinese_payload_not_ascii_escaped(self):
+        m=MockClient()
+        captured=[]
+        def record(system,user,max_tokens=900):
+            captured.append(user)
+            return m(system,user,max_tokens)
+        Astra(client=record).ask("地球的质量是多少")
+        self.assertTrue(all("地球" in s for s in captured))
+
 
 class GateTests(unittest.TestCase):
     def test_strict_label(self):
@@ -208,7 +348,7 @@ class GateTests(unittest.TestCase):
         self.assertEqual(len(m.calls), 2)
         self.assertEqual(m.calls[1]["evidence"], [])
     def test_missing_grounding_allows_model_only(self):
-        for q in ("地球内部构造", "木星是如何形成的"):
+        for q in ("火星的地核", "木星的地壳"):
             with self.subTest(q=q):
                 m = MockClient()
                 answer = Astra(client=m).ask(q)
@@ -248,7 +388,7 @@ class GateTests(unittest.TestCase):
         self.assertEqual(response["status"], "answered")
         self.assertEqual(response["query"], "木星为什么比土星大")
         self.assertEqual(m.calls[1]["question"], "木星为什么比土星大运")
-        self.assertTrue(any("3.6 土星" in c["section"] for c in m.calls[1]["evidence"]))
+        self.assertTrue(any("土星" in c["section"] and "120536" in c["text"] for c in m.calls[1]["evidence"]))
         self.assertEqual(len(m.calls), 2)
 
     def test_rewrite_keeps_explicit_comparison_objects(self):
@@ -319,11 +459,11 @@ class GateTests(unittest.TestCase):
         astra = Astra(client=m)
         history = []
         for q, expected in (("地球","地球"), ("它的质量呢？","地球的质量呢"),
-                            ("比木星大吗？","地球比木星大吗"),
-                            ("为什么呢？","地球比木星大吗，请解释原因"),
+                            ("比木星大吗？","地球的质量比木星大吗"),
+                            ("为什么呢？","地球的质量比木星大吗"),
                             ("它有多热？","地球有多热"),
                             ("那金星呢？","金星有多热"),
-                            ("比水星大吗？","金星比水星大吗")):
+                            ("比水星高吗？","金星的温度比水星高吗")):
             with self.subTest(question=q):
                 r = astra.ask(q, history=history)
                 self.assertEqual(r["status"],"answered")
@@ -380,7 +520,7 @@ class GateTests(unittest.TestCase):
 
     def test_reasoning_and_mixed_provenance(self):
         def mock_answer(p, basis):
-            ids = [c["id"] for c in p["evidence"] if c["section"].endswith(("木星","土星"))]
+            ids = [next(c["id"] for c in p["evidence"] if name in c["section"] and value in c["text"]) for name, value in (("木星","142984"),("土星","120536"))]
             payload = {"status":"answered","basis":basis,"answer":"木星比土星大。","citations":ids}
             if basis == "mixed":
                 payload["supplement"] = "关于行星形成的模型知识。"
@@ -602,8 +742,8 @@ class WebTests(unittest.TestCase):
                       headers={"Content-Type":"application/json"})
         with urlopen(req) as response:
             r = json.load(response)
-        self.assertEqual(r["basis"], "model")
-        self.assertEqual(r["sources"], [])
+        self.assertEqual(r["basis"], "knowledge_base")
+        self.assertTrue(any("巨行星形成" in c["section"] for c in r["sources"]))
         self.assertEqual(r["status"], "answered")
 
     def test_reject_external_origin(self):
