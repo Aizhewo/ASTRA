@@ -1,8 +1,10 @@
 'use strict';
 const $ = id => document.getElementById(id);
 const messages = $('messages'), welcome = $('welcome'), input = $('question');
-let previous = '', busy = false;
-const stateNames = {answered:'知识库回答', refused:'超出领域', insufficient:'资料不足', error:'请求异常', invalid:'无效输入'};
+let conversationHistory = [], busy = false;
+const MAX_HISTORY_TURNS = 4, MAX_HISTORY_ANSWER = 1500;
+const stateNames = {answered:'已回答', refused:'超出领域', insufficient:'资料不足', error:'请求异常', invalid:'无效输入'};
+const basisNames = {knowledge_base:'知识库回答',reasoning:'综合推理',mixed:'知识库＋模型补充',model:'模型知识'};
 function node(tag, cls, text) {
   const el = document.createElement(tag);
   if (cls) el.className = cls;
@@ -10,11 +12,25 @@ function node(tag, cls, text) {
   return el;
 }
 function scrollEnd(){ window.scrollTo({top:document.body.scrollHeight,behavior:'smooth'}); }
-function renderAnswer(data, target) {
+function renderAnswer(data, target, question = '') {
   target.replaceChildren();
   const meta = node('div','meta','✦ ASTRA · 星知 ');
-  if (data.status) meta.append(node('span','tag '+data.status,stateNames[data.status] || '响应'));
-  target.append(meta,node('div','answer',data.answer || '未收到回答。'));
+  if (data.status) {
+    const kind = data.status === 'answered' ? data.basis : data.status;
+    meta.append(node('span','tag '+(kind || data.status),basisNames[kind] || stateNames[data.status] || '响应'));
+  }
+  target.append(meta);
+  const comparable = value => value.normalize('NFKC').trim().replace(/[?!。！？，、]+$/g,'');
+  if (typeof data.query === 'string' && data.query && question && comparable(data.query) !== comparable(question)) {
+    target.append(node('p','interpretation','理解为：'+data.query));
+  }
+  if (data.basis === 'model') target.append(node('p','unverified','以下为模型知识，未经本地知识库核验。'));
+  target.append(node('div','answer',data.answer || '未收到回答。'));
+  if (data.basis === 'mixed' && data.supplement) {
+    const supplement = node('section','supplement');
+    supplement.append(node('h3','','模型知识补充 · 未经本地知识库核验'),node('div','answer',data.supplement));
+    target.append(supplement);
+  }
   if (data.sources?.length) {
     const details = node('details','sources');
     details.append(node('summary','', '知识库引用 · '+data.sources.length+' 个片段'));
@@ -38,15 +54,19 @@ async function send(question) {
   renderAnswer({answer:'正在判断问题领域并检索知识库…'},target); messages.append(target); scrollEnd();
   try {
     const response = await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({question,previous})});
+      body:JSON.stringify({question,history:conversationHistory})});
     const data = await response.json();
-    renderAnswer(data.answer ? data : {status:'error',answer:data.error || '请求失败。'},target);
-    if (data.status==='answered') previous=question;
+    renderAnswer(data.answer ? data : {status:'error',answer:data.error || '请求失败。'},target,question);
+    if (data.status==='answered') {
+      const answer = data.answer + (data.supplement ? '\n模型知识补充（未经核验）：'+data.supplement : '');
+      conversationHistory.push({question:question.slice(0,1000),answer:answer.slice(0,MAX_HISTORY_ANSWER),basis:data.basis});
+      conversationHistory = conversationHistory.slice(-MAX_HISTORY_TURNS);
+    }
   } catch { renderAnswer({status:'error',answer:'无法连接本地服务，请确认 Termux 中 ASTRA 正在运行。'},target); }
   finally { busy=false; $('send').disabled=false; $('reset').disabled=false; scrollEnd(); }
 }
 $('composer').addEventListener('submit',e=>{e.preventDefault();send(input.value);});
 document.querySelectorAll('[data-question]').forEach(btn=>btn.addEventListener('click',()=>send(btn.dataset.question)));
-$('reset').addEventListener('click',()=>{if(busy)return;previous='';messages.replaceChildren();welcome.hidden=false;input.value='';window.scrollTo(0,0);});
+$('reset').addEventListener('click',()=>{if(busy)return;conversationHistory=[];messages.replaceChildren();welcome.hidden=false;input.value='';window.scrollTo(0,0);});
 fetch('/api/status').then(r=>r.json()).then(s=>{$('status').textContent=s.documents+' 份文档 · '+s.chunks+' 个知识片段';})
 .catch(()=>{$('status').textContent='知识库状态不可用';});

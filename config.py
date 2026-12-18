@@ -9,6 +9,9 @@ API_URL = "https://api.deepseek.com/chat/completions"
 MODEL = os.getenv("ASTRA_MODEL", "deepseek-flash")
 TIMEOUT = 45
 MAX_QUESTION = 1000
+MAX_HISTORY_TURNS = 4
+MAX_HISTORY_ANSWER = 1500
+MAX_REQUEST_BYTES = 64000
 HOST = "127.0.0.1"
 PORT = 8765
 

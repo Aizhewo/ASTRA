@@ -1,7 +1,7 @@
 """Local-only browser interface; run with python app.py."""
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from config import HOST, PORT, ROOT
+from config import HOST, PORT, ROOT, MAX_REQUEST_BYTES
 from agent import Astra
 
 ASSETS = {"/": ("templates/index.html", "text/html; charset=utf-8"),
@@ -46,14 +46,14 @@ def make_handler(astra):
                 return self.send_json(403, {"error": "不允许跨站请求"})
             try:
                 length = int(self.headers.get("Content-Length", "0"))
-                if not 0 < length <= 16000:
+                if not 0 < length <= MAX_REQUEST_BYTES:
                     raise ValueError
                 data = json.loads(self.rfile.read(length))
                 if not isinstance(data, dict):
                     raise ValueError
             except (ValueError, UnicodeError):
                 return self.send_json(400, {"error":"请求格式或长度不正确"})
-            response = astra.ask(data.get("question"), data.get("previous", ""))
+            response = astra.ask(data.get("question"), data.get("previous", ""), data.get("history"))
             return self.send_json(400 if response["status"] == "invalid" else 200, response)
         def log_message(self, format, *args):
             # Do not log user queries or credentials.

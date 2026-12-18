@@ -36,6 +36,7 @@ REVERSE_TYPO_RE = re.compile(r"(" + PLANET_RE + r")比进行(?=更|还|冷|热|�
 
 # Query triggers and evidence phrases need not be identical. These are
 # retrieval hints, not facts and not a substitute for the answer model.
+SIZE_EVIDENCE = ("更大", "更小", "最大", "最小", "第二大", "大小", "体积", "直径", "半径", "尺寸")
 TOPICS = (
     (("内部构造", "内部结构", "内部组成", "地核", "地幔", "地壳", "构造"),
      ("内部构造", "内部结构", "内部组成", "内部含有", "地核", "地幔", "地壳",
@@ -62,12 +63,21 @@ TOPICS = (
     (("暗能量",), ("暗能量",)),
     (("宇宙微波背景", "cmb"), ("宇宙微波背景", "微波背景", "cmb")),
     (("事件视界",), ("事件视界",)),
+    (("质量", "多重", "更重", "最重"), ("质量", "更重", "最重", "更轻", "最轻")),
+    (("更大", "更小", "最大", "最小", "大小", "体积", "直径", "半径", "尺寸"),
+     SIZE_EVIDENCE),
 )
 # Drop interrogative boilerplate without gluing unrelated character runs.
 FILLER_RE = re.compile(
     "为什么|是什么|什么是|请问|请你|怎么样|如何|怎么|为何|是否|有哪些|有多少|"
     "什么|多少|哪些|介绍一下|介绍|一下|能不能|可不可以|吗|呢|的"
 )
+
+
+# Comparison syntax contributes no evidence by itself. Remove it from
+# the residual terms only for a multi-object comparison.
+COMPARE_FILLER = re.compile(r"相比|比较|对比|区别|差异|不同|相同|一样|哪个|哪颗|哪一个|谁|和|与|及|比|有|是|更|在|之间")
+UNQUALIFIED_SIZE = frozenset({"大", "小", "大小", "最大", "最小", "多大", "多小", "大运"})
 
 
 def normalize(text):
@@ -211,12 +221,26 @@ class Retriever:
             return []
         query = normalize_query(query)
         targets = entities(query)
+        ordered_targets = list(dict.fromkeys(m.group() for m in OBJECT_RE.finditer(query)
+                                             if m.group() in targets))
+        comparison = len(targets) > 1 and contains_any(
+            query, ("比", "区别", "差异", "不同", "相同", "一样", "哪个", "哪颗", "谁"))
         # Order is meaningful for comparisons ("A 比 B ..."): prefer A's
         # evidence without excluding B's independent relevant section.
-        lead = next((m.group() for m in OBJECT_RE.finditer(query) if m.group() in targets), None)
+        lead = ordered_targets[0] if ordered_targets else None
         tokens = query_tokens(query)
         topics = [evidence for triggers, evidence in TOPICS if contains_any(query, triggers)]
         residual = OBJECT_RE.sub(lambda m: " " if m.group() in targets else m.group(), query)
+        if comparison:
+            residual = COMPARE_FILLER.sub(" ", residual)
+            # Bare "A 比 B 大" asks about size; qualified comparisons of
+            # temperature, mass, gravity, etc. must not retrieve generic size.
+            property_text = re.sub(r"[\s?？。!！，、,]", "", FILLER_RE.sub(" ", residual))
+            explicit_size = contains_any(query, ("体积", "直径", "半径", "尺寸"))
+            if not explicit_size and property_text not in UNQUALIFIED_SIZE:
+                topics = [p for p in topics if p != SIZE_EVIDENCE]
+            if not topics and property_text in UNQUALIFIED_SIZE:
+                topics.append(SIZE_EVIDENCE)
         details = query_tokens(residual)
         # In a question about the distance between specific objects, evidence
         # must concern that pair, not a different body's distance to one of them.
@@ -282,4 +306,20 @@ class Retriever:
             if score >= 0.7:
                 scored.append((score, i))
         scored.sort(key=lambda item: (-item[0], item[1]))
-        return [self.chunks[i] for _, i in scored[:limit]]
+        # Bare object names default to their own article/subsection, not every
+        # incidental mention. Fall back to mentions if no such section exists.
+        if query.strip(" ?？。!！") in OBJECTS:
+            own = [i for _, i in scored if targets & self.subjects[i]]
+            if own:
+                return [self.chunks[i] for i in own[:limit]]
+        ranking = [i for _, i in scored]
+        if comparison and not pair_distance:
+            # Reserve one eligible, directly scoped chunk per compared object
+            # before filling remaining slots. Never bypass property filtering.
+            reserved = []
+            for target in ordered_targets:
+                best = next((i for i in ranking if target in self.subjects[i]), None)
+                if best is not None and best not in reserved:
+                    reserved.append(best)
+            ranking = reserved + [i for i in ranking if i not in reserved]
+        return [self.chunks[i] for i in ranking[:limit]]
