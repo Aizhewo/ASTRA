@@ -15,11 +15,11 @@ STOP = {"什么", "怎么", "为什么", "为何", "是否", "如何", "请问",
 # Longest-match phrases prevent interpreting 太阳系 or 地球日 as object mentions.
 # This vocabulary is intentionally small and can grow with the knowledge base.
 OBJECTS = ("太阳", "水星", "金星", "地球", "火星", "木星", "土星", "天王星",
-           "海王星", "冥王星", "月球", "银河系", "仙女座星系", "黑洞", "中子星", "脉冲星", "比邻星b", "比邻星", "南门二")
+           "海王星", "冥王星", "月球", "银河系", "仙女座星系", "黑洞", "中子星", "脉冲星", "比邻星b", "比邻星c", "比邻星d", "比邻星", "南门二", "火卫一", "火卫二")
 ALIASES = {"月亮": "月球", "mercury": "水星", "venus": "金星", "earth": "地球",
            "mars": "火星", "jupiter": "木星", "saturn": "土星", "uranus": "天王星",
            "neptune": "海王星", "pluto": "冥王星", "moon": "月球", "sun": "太阳",
-           "milky way": "银河系", "black hole": "黑洞", "neutron star": "中子星", "proxima centauri b": "比邻星b", "proxima centauri": "比邻星", "proxima b": "比邻星b", "半人马座α星": "南门二"}
+           "milky way": "银河系", "black hole": "黑洞", "neutron star": "中子星", "proxima centauri b": "比邻星b", "proxima centauri c": "比邻星c", "proxima centauri d": "比邻星d", "proxima c": "比邻星c", "proxima d": "比邻星d", "proxima centauri": "比邻星", "proxima b": "比邻星b", "半人马座α星": "南门二", "phobos": "火卫一", "deimos": "火卫二"}
 NON_OBJECTS = ("太阳系", "地球日", "地球年", "地球式")
 OBJECT_RE = re.compile("|".join(
     re.escape(word) for word in sorted((*OBJECTS, *NON_OBJECTS), key=len, reverse=True)
@@ -46,6 +46,8 @@ TOPICS = (
     (("温度", "更热", "更冷", "最热", "最冷", "多热", "多冷", "温差", "温室效应", "有多热", "有多冷"),
      ("温度", "高温", "低温", "温室效应", "最热", "最冷", "温差", "热量", "更热", "更冷", "摄氏度", "开尔文")),
     (("生命", "宜居", "生存条件"), ("生命", "宜居", "生存条件")),
+    (("有行星", "有哪些行星", "有几颗行星", "多少颗行星", "行星系统", "系外行星系统"),
+     ("行星系统", "系外行星", "候选行星")),
     (("公转周期", "绕行一周", "公转一周", "绕太阳一圈"),
      ("公转周期", "公转一周", "完成一次公转", "绕行一周")),
     (("距离", "相距", "有多远", "多远", "离多远"),
@@ -95,6 +97,7 @@ def normalize_query(text):
     text = unicodedata.normalize("NFKC", text).casefold()
     text = re.sub(r"((?:几|多少|多|[一二两三四五六七八九十0-9]+)颗)月亮", r"\1天然卫星", text)
     text = normalize(text)
+    text = re.sub(r"比邻星\s+([bcd])(?![a-z0-9])", r"比邻星\1", text)
     text = TYPO_RE.sub("金星", text)
     return REVERSE_TYPO_RE.sub(r"\1比金星", text)
 
@@ -135,6 +138,8 @@ def primary_subject(chunk, leaf):
     if name in OBJECTS:
         return {name}
     title = normalize(chunk.title).strip()
+    if title == "比邻星" and name == "行星系统":
+        return {"比邻星"}
     if title in OBJECTS:
         return {title}
     # Named property document, not an arbitrary incidental mention.
@@ -328,6 +333,8 @@ class Retriever:
                         score += 5.0
             if topics:
                 score += 3.0 * topic_hits
+                if targets == {"比邻星"} and self.leaves[i] == "行星系统" and contains_any(query, ("行星", "有几颗", "多少颗")):
+                    score += 12.0
                 if ESCAPE_EVIDENCE in topics and "逃逸" in passage:
                     score += 5.0
                 score += sum(contains_any(self.leaves[i], p) for p in topics)

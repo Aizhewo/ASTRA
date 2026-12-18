@@ -3,7 +3,8 @@ import unicodedata
 import re
 from classifier import classify_question, NEEDS_CLARIFICATION
 from llm import complete, LLMError, LLMFormatError, StructuredSession, parse_object
-from retriever import Retriever
+from retriever import Retriever, normalize_query, entities, OBJECTS
+from conversation import neighbour_comparison, standalone_question
 from config import MAX_QUESTION, MAX_HISTORY_TURNS, MAX_HISTORY_ANSWER, MAX_HISTORY_CHARS
 
 REFUSAL = "抱歉，我是 ASTRA · 星知，只回答天文学相关问题。你可以询问行星、恒星、星系、黑洞或天文观测。"
@@ -46,6 +47,8 @@ history 的 question 是原始提问，query 是上轮补全的独立问法；�
 历史回答只用于理解指代，不把其中未经核验的事实作为证据。
 例如“地球”后问“比木星大吗”，答案应比较地球是否比木星大，而不是介绍木星。
 若用户明确切换话题，以当前问题为准。不要凭空补充未指定的对象。
+对明确补全为“月球的直径”的追问，不得改回答地球的直径。
+“其邻星”不是“比邻星”，缺少明确比较目标时只能询问用户，不能猜测。
 失败轮次的用户原问题仍是上下文；如果上一问关于光逃不出黑洞，当前继续追问为什么逃不出，
 要解释光的命运，而非泛泛讨论物体；从事件视界和时空因果关系解释，不简单表述为光被牛顿引力拉住。
 优先使用 evidence，但知识库是参考而不是回答许可。不要要求一段资料完整包含答案：
@@ -53,6 +56,9 @@ history 的 question 是原始提问，query 是上轮补全的独立问法；�
 若有部分支持，可回答已知事实并用模型自身的可靠天文常识补充成因或背景。
 无相关资料时仍尽力用自身知识回答稳定的天文科学常识，明确标明未经本地知识库核验。
 引用之前检查正文每个重要事实是否被所选片段支持；比较数值时检查同一物理量、单位和观测口径。
+天文质量等大数量级统一用科学计数法和标准单位，例如 5.97 × 10^24 kg；
+不要再换算成万亿、京、垓等容易出错的中文大数单位。
+注意比邻星 b 与 d 的公转周期使用天，而候选行星 c 使用年；不能混淆，也不能把候选行星说成已确认。
 数值若只能由所引片段计算，使用 reasoning 并说明推导。若只检索到比较的一方，不能把其余事实当作本地知识。
 不得将模型记忆、历史回答或猜测冒充知识库事实；不得编造来源、引用 ID、观测数据或精度。
 无联网核验能力，不编造实时天象、最新发现、精确观测记录或研究结论；
@@ -154,6 +160,41 @@ def satellite_counts(text):
 
 
 
+# Reject redundant large-unit mass expressions regardless of declared basis.
+# Scientific notation is safer than ambiguous Chinese myriad-unit conversion.
+LARGE_MASS_UNIT = re.compile(r"(?:\d[\d,.]*|[一二三四五六七八九十])\s*[万亿兆京垓秭穰沟涧正载]{1,8}\s*(?:千克|公斤|kg)", re.I)
+# Narrow guard for the observed b/c/d day-year confusion. Check affirmative
+# period statements only; do not purport to fact-check every number.
+PERIOD = re.compile(r"(?:公转(?:周期|一周)|轨道周期|绕(?:恒星|比邻星|宿主星)(?:运行)?一周)"
+                    r"[^。！？；\n0-9]{0,12}(\d+(?:\.\d+)?)\s*(?:个)?(?:地球)?(天|日|年)")
+
+PROPERTY_SUBJECT = re.compile(r"^(?:请问)?("+"|".join(map(re.escape, sorted(OBJECTS, key=len, reverse=True)))+
+                              r")(?:的)?(?:平均|赤道|表面)?(直径|半径|质量|密度|温度|公转周期|自转周期)")
+def check_science_notation(text, query):
+    if LARGE_MASS_UNIT.search(text):
+        raise LLMFormatError("大质量须用科学计数法和标准单位。")
+    # Split sentences and table rows to avoid applying b's period to c.
+    normalized = normalize_query(text.replace("*", "").replace("`", ""))
+    requested = PROPERTY_SUBJECT.match(normalize_query(query))
+    offered = PROPERTY_SUBJECT.match(normalized.strip())
+    if (requested and offered and len(entities(query)) == 1
+            and offered[2] == requested[2] and offered[1] != requested[1]):
+        raise LLMFormatError("答复的物理量主体与用户问题不一致。")
+    for clause in re.split(r"[。！？；\n]", normalized):
+        names = entities(clause) & {"比邻星b", "比邻星c", "比邻星d"}
+        if not names:
+            names = entities(query) & {"比邻星b", "比邻星c", "比邻星d"}
+        if len(names) != 1:
+            continue
+        name = next(iter(names))
+        for match in PERIOD.finditer(clause):
+            if re.search(r"不是|并非|错误|误写", clause[max(0,match.start()-8):match.end()]):
+                continue
+            value, unit = float(match[1]), match[2]
+            if ((name == "比邻星c" and unit in ("天","日") and 4 <= value <= 6)
+                    or (name in ("比邻星b","比邻星d") and unit == "年" and 4 <= value <= 12)):
+                raise LLMFormatError("比邻星行星的公转周期单位混淆。")
+
 def validate_answer(raw, hits, query):
     data = parse_object(raw)
     status = data.get("status")
@@ -174,6 +215,7 @@ def validate_answer(raw, hits, query):
             or (basis != "model" and not ids)
             or (basis != "mixed" and supplement.strip())):
         raise LLMFormatError("回答或来源字段不符合约定。")
+    check_science_notation(answer+"\n"+supplement, query)
     # A response explicitly admitting unverified material in its cited body
     # cannot honestly be marked grounded. Keep the answer but discard all
     # attribution; never guess which sentences a citation supports.
@@ -213,12 +255,23 @@ class Astra:
             if query is None:
                 return result("refused", REFUSAL)
             if query is NEEDS_CLARIFICATION:
+                neighbour = neighbour_comparison(question)
+                if neighbour:
+                    target = neighbour["subject"]
+                    options = "火星、土星，还是比邻星（恒星）" if not neighbour["possessor"] else "火星还是土星"
+                    detail = f"你想将{target}与哪颗天体比较？"
+                    if target == "木星":
+                        detail += f"例如{options}？"
+                    return result("clarify", detail+"若未指定物理量，我将默认比较直径。")
                 return result("clarify", CLARIFY)
             hits = self.retriever.search(query, limit=5)
             evidence = [{"id": c.id, "title": c.title, "section": c.section, "text": c.text}
                         for c in hits]
-            payload = {"question": question, "query": query, "previous": previous,
-                       "history": history, "evidence": evidence}
+            # A standalone question needs no earlier, unrelated topics.
+            # Preserve history for follow-ups and clarification restoration.
+            independent = standalone_question(question) and not (history and history[-1].get("status") == "clarify")
+            payload = {"question": question, "query": query, "previous": "" if independent else previous,
+                       "history": [] if independent else history, "evidence": evidence}
             return session.request(SYSTEM, payload, lambda raw: validate_answer(raw, hits, query),
                                    1500, "回答")
         except LLMError as exc:

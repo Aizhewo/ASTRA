@@ -24,6 +24,18 @@ PLURAL = frozenset({"它们", "二者", "两者", "这两颗", "这两颗天体"
 # This avoids matching words beginning with 比, such as 比邻星.
 _COMPARE_TARGET = "|".join(map(re.escape, sorted(DIRECT_TERMS, key=lambda t: (-len(t), t))))
 COMPARE = re.compile(r"^(?:比|相比于?)(?:"+_COMPARE_TARGET+r")(?:的)?(?:质量|温度|体积|直径|半径|密度|公转周期|自转周期|距离)?(?:更|还|要|略|稍)?(?:大|小|高|低|热|冷|重|轻|长|短|快|慢|远|近|强|弱)(?:多少|得多|一些|很多|吗|么|呢|啊)?$")
+# “比邻星” is a name; “比其邻星” is a comparison with an unspecified
+# neighbour. Do not let an earlier named star fill the missing target.
+NEIGHBOUR_COMPARE = re.compile(
+    r"^(?P<subject>"+_COMPARE_TARGET+r")(?P<attribute>的(?:质量|体积|直径|半径|密度|温度))?"
+    r"比(?P<possessor>其|它的|它|自己的|附近的)?邻(?:近)?(?:星|行星|天体)"
+    r"(?P<tail>(?:更|还|要)?(?:大|小|重|轻|高|低|热|冷)(?:多少|吗|呢|么|一点|很多)?)$")
+NAME_REQUEST = re.compile(
+    r"(?:叫什么(?:名字)?|叫啥|叫什么名称|名称是什么|名字是什么|是哪(?:一)?颗|是哪(?:一)?个|是哪位|是什么名字)")
+FOCUS_REQUEST = re.compile(r"(?:的)?(?:唯一(?:的)?|天然|主要|最大|最近)*"
+                           r"(?:卫星|行星|恒星|伴星|宿主星|天体)(?:的)?")
+FOLLOWUP_MARKER = re.compile(r"^(?:那|所以|它|其|这个|这颗|那颗|为什么呢)|"
+                             r"(?:(?:它|其)的|上述|前面|刚才|上一|之前|另一颗|(?<!比)邻星)")
 ATTRIBUTES = ("表面温度", "公转周期", "自转周期", "内部结构", "内部构造", "卫星数量",
               "质量", "密度", "温度", "体积", "直径", "半径", "寿命", "年龄", "距离", "磁场", "大气")
 COLLECTIVES = frozenset({"恒星", "行星", "星系", "星团", "星云", "卫星", "矮行星", "系外行星",
@@ -75,6 +87,48 @@ def frame(text):
     return names, ""
 
 
+def neighbour_comparison(text):
+    return NEIGHBOUR_COMPARE.fullmatch(normalize_query(text).strip(PUNCT))
+
+
+def standalone_question(text):
+    """Forget unrelated history only for clearly explicit new questions."""
+    raw = normalize_query(text).strip(PUNCT)
+    if raw in DIRECT_TERMS:
+        return True
+    if raw.endswith("呢") or FOLLOWUP_MARKER.search(raw):
+        return False
+    return any(raw.startswith(name) or raw.startswith("请问"+name) for name in OBJECTS)
+
+
+def answer_focus(question, answer, previous_names):
+    """Resolve naming/identification answers; avoid treating any mention as focus.
+
+    A long natural-language answer often begins with a direct identification,
+    then provides supporting explanation with several additional objects.
+    """
+    if not (NAME_REQUEST.search(question) and FOCUS_REQUEST.search(question)):
+        return "", False
+    answer = normalize_query(answer).replace("*","").replace("`","").strip(PUNCT)
+    if answer in OBJECTS and answer not in previous_names:
+        return answer, True
+    # Stable Earth-Moon relationship, but only when the assistant actually
+    # introduced the Moon as the answer, not for unrelated property questions.
+    if (re.fullmatch(r"(?:请问)?地球(?:的)?(?:唯一(?:的)?|天然)?卫星(?:叫(?:什么(?:名字)?|啥)|(?:的)?(?:名字|名称)是什么|是(?:哪一?颗|哪个))", question)
+            and "月球" in entities(answer)):
+        return "月球", True
+    # Prefer a unique newly named object in the answer's leading direct
+    # identification; if several candidates appear, require model clarification.
+    first = re.split(r"[。！？；\n]", answer, maxsplit=1)[0]
+    introduced = entities(first) - set(previous_names)
+    if len(introduced) == 1 and re.search(r"叫(?:做|作)?|(?:就)?是|名为|称为", first):
+        return next(iter(introduced)), True
+    all_new = entities(answer) - set(previous_names)
+    if len(all_new) == 1:
+        return next(iter(all_new)), False
+    return "", False
+
+
 def recent_queries(history, previous):
     """Keep contiguous usable turns; a refusal or unrelated turn ends a frame."""
     turns = history or ([{"question": previous}] if previous else [])
@@ -103,9 +157,15 @@ def resolve_context(normalized, previous="", history=None):
                          and latest.get("basis") != "local")
     # If the assistant requested an object, a bare object can complete the
     # interrupted question. Full new questions are always separate.
+    if neighbour_comparison(raw):
+        return Resolution(normalized, ambiguous=True)
     if latest.get("status") == "clarify" and raw in DIRECT_TERMS:
         pending = normalize_query(latest["question"]).strip(PUNCT)
         pending = LEAD.sub("", pending, count=1).strip(PUNCT)
+        neighbour = neighbour_comparison(pending)
+        if neighbour and raw in OBJECTS and raw != neighbour["subject"]:
+            attr = neighbour["attribute"] or ("的直径" if re.match(r"(?:更|还|要)?(?:大|小)", neighbour["tail"]) else "")
+            return Resolution(neighbour["subject"] + attr + "比" + raw + neighbour["tail"], True, False, True)
         if COMPARE.fullmatch(pending) and raw not in topics(pending):
             return Resolution(raw + pending, True, False, True)
         pronoun = PRONOUN.match(pending)
@@ -114,13 +174,18 @@ def resolve_context(normalized, previous="", history=None):
     recent = recent_queries(history, previous)
     last = recent[0] if recent else ""
     names, primary = frame(last)
-    # A short factual answer can establish an entity that was not named in
-    # the question (e.g. "地球的卫星叫什么" -> "月球"). Keep it a soft hint.
-    if last and latest.get("status", "answered") == "answered" and re.search(
-            r"叫什么|是什么|是哪颗|是哪一颗|哪颗行星|哪个天体", last):
-        answer = normalize_query(latest.get("answer", "")).strip(PUNCT)
-        if answer in OBJECTS and answer not in names:
-            names, primary = (answer,), answer
+    # A naming question can establish a new focus, even if the generated
+    # explanation also mentions the original parent and other bodies.
+    focus_certain = False
+    if last and latest.get("status", "answered") == "answered":
+        focus, focus_certain = answer_focus(last, latest.get("answer", ""), names)
+        if focus:
+            names, primary = (focus,), focus
+        elif NAME_REQUEST.search(last) and FOCUS_REQUEST.search(last):
+            # More than one possible answer referent: do not default to the parent.
+            introduced = entities(normalize_query(latest.get("answer", ""))) - set(names)
+            if len(introduced) > 1:
+                names, primary = tuple(sorted(introduced)), ""
     pair = names if len(names) == 2 else ()
     if len(names) == 1 and not pair:
         for earlier in recent[1:]:
@@ -190,7 +255,7 @@ def resolve_context(normalized, previous="", history=None):
             tail = short[pronoun.end():]
             if not plural and COMPARE.fullmatch(tail) and last_attr and not any(a in tail for a in ATTRIBUTES):
                 proposed = referent + "的" + last_attr + tail
-            return changed(proposed)
+            return changed(proposed, certain=focus_certain)
         return unresolved()
 
     if PAIR.match(short) and not topics(short):
@@ -209,7 +274,7 @@ def resolve_context(normalized, previous="", history=None):
     # arbitrary commands, explicit new subjects, or general everyday questions.
     if PROPERTY.fullmatch(short):
         if primary:
-            return changed(primary + ("的" if not short.startswith("的") and not short.startswith(("多", "有", "会", "能")) else "") + short)
+            return changed(primary + ("的" if not short.startswith("的") and not short.startswith(("多", "有", "会", "能")) else "") + short, certain=focus_certain)
         if len(names) == 2:
             return changed("和".join(names) + "的" + short.lstrip("的"))
         # Some are legitimate standalone concepts; leave them to the gate.

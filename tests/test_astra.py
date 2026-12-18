@@ -309,6 +309,92 @@ class FifthRoundConversationTests(unittest.TestCase):
         self.assertTrue(all("地球" in s for s in captured))
 
 
+class SixthRoundTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.r = Retriever()
+
+    def test_rich_answer_transfers_focus_even_if_gate_rewrites_host(self):
+        for answer in (
+            "**月球**是地球唯一的一颗天然卫星，平均距离约38.4万千米。其他行星如木星也有卫星。",
+            "地球的天然卫星叫作**月球（Moon）**。\n它绕地球运行，月相与太阳照明有关。",
+            "地球仅有一颗天然卫星，就是月球。月球对地球的潮汐有影响。"):
+            with self.subTest(answer=answer):
+                m = MockClient('{"decision":"ALLOW","query":"地球的直径是多少"}')
+                h = [{"question":"地球的卫星叫什么","answer":answer,"basis":"knowledge_base"}]
+                out = Astra(self.r, m).ask("它的直径呢", history=h)
+                self.assertEqual(out["query"], "月球的直径呢")
+                self.assertTrue(any("3474.8" in c["text"] for c in m.calls[-1]["evidence"]))
+                self.assertFalse(any("12756" in c["text"] for c in m.calls[-1]["evidence"]))
+
+    def test_multiple_named_satellites_do_not_pick_parent(self):
+        h = [{"question":"火星的卫星叫什么","answer":"火星有两颗天然卫星，分别是火卫一和火卫二。","basis":"model"}]
+        # Two possible satellites require disambiguation even when the model
+        # tries to guess the earlier parent or one of the satellites.
+        for gate in ('{"decision":"ALLOW","query":"火星的直径是多少"}',
+                     '{"decision":"ALLOW","query":"火卫一的直径是多少"}'):
+            m=MockClient(gate)
+            self.assertEqual(Astra(self.r,m).ask("它的直径呢",history=h)["status"],"clarify")
+
+    def test_neighbour_ambiguity_and_restoration(self):
+        h = [{"question":"比邻星","answer":"比邻星是恒星","basis":"model"}]
+        for q in ("木星比邻星大多少","木星比其邻星大多少","木星比它的邻星大多少"):
+            m=MockClient('{"decision":"ALLOW","query":"木星和比邻星相比哪个更大"}')
+            a=Astra(self.r,m)
+            out=a.ask(q,history=h)
+            self.assertEqual(out["status"],"clarify")
+            self.assertIn("火星",out["answer"])
+            self.assertEqual(m.calls,[])
+            m.classification="ALLOW"
+            out=a.ask("土星",history=h+[{"question":q,"answer":"","status":"clarify"}])
+            self.assertEqual(out["query"],"木星的直径比土星大多少")
+            self.assertTrue(any("142984" in c["text"] for c in m.calls[-1]["evidence"]))
+            self.assertTrue(any("120536" in c["text"] for c in m.calls[-1]["evidence"]))
+
+    def test_named_star_comparison_and_old_history_isolation(self):
+        h=[{"question":"太阳","answer":"太阳简介","basis":"model"}]
+        for q in ("木星比比邻星大多少","木星和比邻星相比哪个更大"):
+            m=MockClient('{"decision":"ALLOW","query":"木星和太阳比邻星相比哪个更大"}')
+            out=Astra(self.r,m).ask(q,history=h)
+            self.assertEqual(out["query"],q)
+            self.assertTrue(all(not p["history"] for p in m.calls))
+            self.assertTrue(any("19.5万千米" in c["text"] for c in m.calls[-1]["evidence"]))
+
+    def test_proxima_system_and_specific_periods(self):
+        for q, phrase, source in (
+                ("比邻星有行星吗","候选行星比邻星c","eso.org"),
+                ("比邻星 c 的公转周期","约5年","eso.org"),
+                ("比邻星 d 的公转周期","约5.1天","science.nasa.gov"),
+                ("比邻星 b 的公转周期","约11.2天","science.nasa.gov")):
+            with self.subTest(q=q):
+                hits=self.r.search(q)
+                self.assertTrue(hits)
+                self.assertIn(phrase,hits[0].text)
+                self.assertIn(source,hits[0].url)
+
+    def test_invalid_unit_and_subject_retry(self):
+        for q, wrong, correct in (
+            ("地球的质量是多少","地球的质量为5.97 × 10^24 kg，也就是5970垓千克。","地球质量约为5.97 × 10^24 kg。"),
+            ("比邻星c的公转周期","比邻星c的公转周期约为5.2天。","比邻星c是候选行星，公转周期约5年。"),
+            ("比邻星d的公转周期","比邻星d的公转周期约为5.1年。","比邻星d的公转周期约5.1天。"),
+            ("月球的直径是多少","**地球的直径**约12756千米。","月球的平均直径约3474.8千米。")):
+            with self.subTest(q=q):
+                seen=[]
+                def model(p):
+                    seen.append(p)
+                    return json.dumps({"status":"answered","basis":"model","citations":[],
+                                       "answer":wrong if len(seen)==1 else correct})
+                m=MockClient(answer=model)
+                out=Astra(self.r,m).ask(q)
+                self.assertEqual(out["answer"],correct)
+                self.assertEqual(len(m.calls),3)
+                m=MockClient(answer=json.dumps({"status":"answered","basis":"model",
+                                              "citations":[],"answer":wrong}))
+                out=Astra(self.r,m).ask(q)
+                self.assertEqual(out["status"],"error")
+                self.assertEqual(len(m.calls),3)
+
+
 class GateTests(unittest.TestCase):
     def test_strict_label(self):
         self.assertFalse(in_domain("问题", client=MockClient("ALLOW\n额外说明")))

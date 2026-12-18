@@ -2,7 +2,7 @@
 from llm import complete, StructuredSession, parse_object, LLMFormatError
 from config import MAX_QUESTION
 from retriever import normalize_query, entities, BLACK_HOLE_ESCAPE
-from conversation import DIRECT_TERMS, LIGHT, resolve_context, ATTRIBUTES
+from conversation import DIRECT_TERMS, LIGHT, resolve_context, ATTRIBUTES, neighbour_comparison, standalone_question
 
 NEEDS_CLARIFICATION = object()
 
@@ -24,7 +24,7 @@ history 包括回答失败的提问，失败不代表话题终止。优先继承
 “地球”→“它的质量呢”→“比木星大吗”：问的是地球的质量是否比木星大，必须保留质量属性。
 上一轮回答可能引入新主体，例如“地球的天然卫星叫什么”答“月球”，下一轮“它多大”可能指月球。
 normalized_question 只是候选，若原句与回答历史明确支持另一指代，修正候选，不要机械继承。
-“比邻星是什么”是独立的天文问题，不是比较句。“恒星→它们如何形成”是集合指代。
+“比邻星是什么”是独立的天文问题，不是比较句。邻星、其邻星指代不明确时必须澄清，不能擅自改写为比邻星。“恒星→它们如何形成”是集合指代。
 如果上一问请求澄清，当前补充对象时恢复原问题。用户明确切换到新问题时不继承。
 若使用了错误的天体类别（例如木星是恒星），请澄清或纠正概念，不要默默替换意图。
 对于连续“为什么”，保留原检索主题，回答阶段结合原始追问解释原因。
@@ -50,12 +50,15 @@ def classify_question(question, previous="", client=complete, history=None, sess
     """Return a retrieval query, clarification sentinel, or None for denial."""
     normalized = normalize_query(question).strip()
     bare = normalized.strip(" \t\r\n?!。！？，、")
+    if neighbour_comparison(bare):
+        return NEEDS_CLARIFICATION
     resolution = resolve_context(normalized, previous, history)
     if bare in DIRECT_TERMS and not resolution.resolved and not (history and history[-1].get("status") == "clarify"):
         return bare
     candidate = resolution.query
+    independent = not resolution.resolved and standalone_question(bare)
     payload = {"question": question, "normalized_question": candidate,
-               "previous": previous, "history": history or []}
+               "previous": "" if independent else previous, "history": [] if independent else (history or [])}
 
     def validate(raw):
         # Accept legacy exact labels; never interpret unrelated text as a decision.
@@ -81,6 +84,10 @@ def classify_question(question, previous="", client=complete, history=None, sess
             return NEEDS_CLARIFICATION
         # Keep all explicitly named subjects, including the light in a
         # black-hole escape question or a clear continuation of that question.
+        if neighbour_comparison(rewritten):
+            return NEEDS_CLARIFICATION
+        if (independent and entities(rewritten) - entities(normalized)):
+            return candidate
         if (not entities(normalized) <= entities(rewritten)
                 or ("黑洞" in entities(candidate) and LIGHT.search(candidate)
                     and BLACK_HOLE_ESCAPE.search(candidate) and not LIGHT.search(rewritten))):
