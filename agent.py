@@ -3,7 +3,7 @@ import unicodedata
 import re
 from classifier import classify_question, NEEDS_CLARIFICATION
 from llm import complete, LLMError, LLMFormatError, StructuredSession, parse_object
-from retriever import Retriever
+from retriever import Retriever, OBJECTS, entities, leaf_heading, normalize_query, primary_subject
 from evidence import check_evidence
 from conversation import neighbour_comparison, independent_turn
 from config import MAX_QUESTION, MAX_HISTORY_TURNS, MAX_HISTORY_ANSWER, MAX_HISTORY_CHARS
@@ -12,7 +12,7 @@ REFUSAL = "抱歉，我是 ASTRA · 星知，只回答天文学相关问题。�
 CLARIFY = "你想了解或比较哪个天体？请补充具体对象，我就能继续回答你的天文学问题。"
 MISSING = "这个问题属于天文学，但目前没有足够可靠的信息支持回答。你可以补充条件、换一种问法，或查阅权威天文资料。"
 BASIS = frozenset({"knowledge_base", "reasoning", "mixed", "model"})
-HISTORY_BASIS = BASIS | {"local"}
+HISTORY_BASIS = BASIS | {"local", "extract"}
 IDENTITY = ("我是 ASTRA · 星知，一名天文学科普问答助手。我可以帮助你了解太阳系、行星、恒星、"
             "星系、黑洞、宇宙演化和天文观测，也能解释相关的行星科学与天体生物学问题。"
             "我会优先参考本地知识库，必要时标明未经核验的模型知识补充。")
@@ -80,7 +80,8 @@ history 的 question 是原始提问，query 是上轮补全的独立问法；�
 - model：没有可靠本地证据支持回答，answer 写模型知识，citations 必须为空数组。
   即使 evidence 非空，不相关或不足以支撑任何回答时也不要强行引用。
 非 mixed 模式不要填写 supplement（或填空字符串）。
-例如 {"status":"answered","basis":"knowledge_base","answer":"回答正文","citations":["K001"]}。
+回答成功时 status 为 answered，必须填写 basis、answer 和 citations。
+引用编号只能逐字复制本轮 evidence 的 id，放在 citations 数组内。不要在正文或补充中插入编号。
 拒绝或无法可靠回答时分别输出 {"status":"refused"} 或 {"status":"insufficient"}。
 不要在正文中附加来源网址，不要输出 Markdown 代码围栏或 JSON 之外的内容。"""
 
@@ -137,6 +138,43 @@ def clean_history(history):
 
 UNVERIFIED_MARKER = re.compile(r"未经(?:本地)?知识库核验|未经过(?:本地)?知识库核验|模型知识补充|部分内容(?:来自|基于)模型")
 INLINE_SOURCE = re.compile(r"(?<![a-z0-9])K\d{3,}(?![a-z0-9])|https?://", re.I)
+ID_LIST = r"K\d{3,}(?:\s*[,，、]\s*K\d{3,})*"
+BRACKET = re.compile(r"\[(" + ID_LIST + r")\]|【(" + ID_LIST + r")】")
+
+
+def remove_declared_markers(answer, ids):
+    """Only discard redundant bracketed IDs already checked against evidence."""
+    def replace(match):
+        keys = re.split(r"\s*[,，、]\s*", match[1] or match[2])
+        if not all(key in ids for key in keys):
+            raise LLMFormatError("正文引用与引用列表不一致。", "CITATION")
+        return ""
+    return BRACKET.sub(replace, answer).strip()
+
+
+def definition_subject(question):
+    """Strict whole-input matches. No mixed requests or implied subjects."""
+    text = normalize_query(question).strip(" \t\n?!。")
+    text = re.sub(r"^请问[, ]*", "", text)
+    if text.startswith("什么是"):
+        text = text[3:].strip()
+    elif text.endswith("是什么"):
+        text = text[:-3].strip()
+    return text if text in OBJECTS else ""
+
+
+def find_intro(subject, hits):
+    """Only a self-scoped introductory passage qualifies for verbatim display."""
+    for c in hits:
+        leaf = leaf_heading(c)
+        heading = re.sub(r"^\d+(?:\.\d+)*\.?\s*", "", leaf)
+        if (primary_subject(c, leaf) == {subject}
+                and (heading == subject or heading.startswith(("基本介绍", "定义与", subject+"的基本特征")))
+                and subject in entities(normalize_query(c.text.split("。", 1)[0]))):
+            return c
+    return None
+
+
 def validate_answer(raw, hits, query):
     data = parse_object(raw)
     status = data.get("status")
@@ -149,14 +187,16 @@ def validate_answer(raw, hits, query):
     by_id = {c.id: c for c in hits}
     if (status != "answered" or not isinstance(answer, str) or not answer.strip()
             or not isinstance(basis, str) or basis not in BASIS
-            or not isinstance(ids, list)
-            or any(not isinstance(item, str) or item not in by_id for item in ids)
             or not isinstance(supplement, str)
-            or INLINE_SOURCE.search(answer + " " + supplement)
-            or (basis == "model" and (ids or supplement.strip()))
-            or (basis != "model" and not ids)
             or (basis != "mixed" and supplement.strip())):
-        raise LLMFormatError("回答或来源字段不符合约定。")
+        raise LLMFormatError("回答字段不符合约定。")
+    if (not isinstance(ids, list)
+            or any(not isinstance(item, str) or item not in by_id for item in ids)
+            or (basis == "model" and ids) or (basis != "model" and not ids)):
+        raise LLMFormatError("引用列表与资料或来源模式不符。", "CITATION")
+    answer = remove_declared_markers(answer, ids)
+    if not answer or INLINE_SOURCE.search(answer + " " + supplement):
+        raise LLMFormatError("禁止正文网址或未核对的引用。", "CITATION")
     cited = [by_id[i] for i in dict.fromkeys(ids)]
     check_evidence(query, answer, supplement, basis, hits, cited)
     # A body admitting unverified material cannot keep its citations.
@@ -200,14 +240,34 @@ class Astra:
                     return result("clarify", detail+"若未指定物理量，我将默认比较直径。")
                 return result("clarify", CLARIFY)
             hits = self.retriever.search(query, limit=5)
+            subject = definition_subject(question)
+            independent = independent_turn(question, history) or bool(subject and "什么是" in question)
+            overview = independent and subject and entities(normalize_query(query)) == {subject}
+            intro = None
+            if overview:
+                # A gate rewrite like “比邻星的基本特征” may match no local
+                # heading. Preserve the direct subject entry within five hits.
+                intro = find_intro(subject, hits)
+                if intro is None:
+                    intro = find_intro(subject, self.retriever.search(subject, limit=5))
+                if intro:
+                    hits = [intro] + [c for c in hits if c.id != intro.id][:4]
             evidence = [{"id": c.id, "title": c.title, "section": c.section, "text": c.text}
                         for c in hits]
-            # A standalone question needs no earlier, unrelated topics.
-            # Preserve history for follow-ups and clarification restoration.
-            independent = independent_turn(question, history)
             payload = {"question": question, "query": query, "previous": "" if independent else previous,
                        "history": [] if independent else history, "evidence": evidence}
-            return session.request(SYSTEM, payload, lambda raw: validate_answer(raw, hits, query),
-                                   1500, "回答")
+            prompt = SYSTEM
+            if overview:
+                prompt += ("\n本轮只需简要介绍该天体。优先引用直接定义它的片段，"
+                           "只写类别和主要特征，不主动展开参数换算或行星清单。")
+            try:
+                return session.request(prompt, payload, lambda raw: validate_answer(raw, hits, query),
+                                       1500, "回答")
+            except LLMFormatError as exc:
+                if not intro:
+                    raise
+                # No failed model output, invented sources or extra API call.
+                return {**result("answered", intro.text, [intro.citation()], "extract", query=query),
+                        "diagnostic": exc.code}
         except LLMError as exc:
             return result("error", str(exc), query=query or "")

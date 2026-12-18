@@ -130,5 +130,14 @@ const send = q=>vm.runInContext('send('+JSON.stringify(q)+')',sandbox);
   await send('边界');
   await send('下一轮');
   assert.equal(calls.at(-1).history.at(-1).answer,'星'.repeat(1499));
+  response={status:'answered',basis:'extract',answer:'比邻星是一颗红矮星。',diagnostic:'JSON',
+    sources:[{title:'比邻星',section:'比邻星',path:'比邻星.md',excerpt:'比邻星是一颗红矮星。'}]};
+  await send('比邻星是什么');
+  assert.match(flatten(current()),/知识库原文/);
+  assert.match(flatten(current()),/模型回答未通过校验/);
+  assert.doesNotMatch(flatten(current()),/模型选择的本地资料/);
+  await send('它有行星吗');
+  assert.equal(calls.at(-1).history.at(-1).basis,'extract');
+  assert.equal(calls.at(-1).history.at(-1).answer,'比邻星是一颗红矮星。');
   console.log('Frontend regression passed: history, rendering, cancellation, timeouts, reset and stale replies.');
 })().catch(e=>{console.error(e);process.exitCode=1;});

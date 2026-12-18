@@ -5,7 +5,7 @@ let conversationHistory = [], active = null;
 const WAIT_LIMIT_MS = 150000;
 const MAX_HISTORY_TURNS = 10, MAX_HISTORY_ANSWER = 1500, MAX_HISTORY_CHARS = 8000;
 const stateNames = {answered:'已回答', refused:'超出领域', insufficient:'资料不足', error:'请求异常', invalid:'无效输入', clarify:'需要补充'};
-const basisNames = {knowledge_base:'知识库回答',reasoning:'综合推理',mixed:'知识库＋模型补充',model:'模型知识',local:'功能介绍'};
+const basisNames = {knowledge_base:'知识库回答',reasoning:'综合推理',mixed:'知识库＋模型补充',model:'模型知识',local:'功能介绍',extract:'知识库原文'};
 function node(tag, cls, text) {
   const el = document.createElement(tag);
   if (cls) el.className = cls;
@@ -75,6 +75,9 @@ function renderAnswer(data, target, question = '') {
   if (typeof data.query === 'string' && data.query && question && comparable(data.query) !== comparable(question)) {
     target.append(node('p','interpretation','理解为：'+data.query));
   }
+  if (data.basis === 'extract') {
+    target.append(node('p','muted','模型回答未通过校验，以下摘自本地知识库。'));
+  }
   if (data.basis === 'model') target.append(node('p','unverified','以下为模型知识，未经本地知识库核验。'));
   target.append(markdown(data.answer || '未收到回答。'));
   if (data.basis === 'mixed' && data.supplement) {
@@ -84,7 +87,8 @@ function renderAnswer(data, target, question = '') {
   }
   if (data.sources?.length) {
     const details = node('details','sources');
-    details.append(node('summary','', '知识库引用 · '+data.sources.length+' 个片段'),node('p','muted','模型选择的本地资料，引用与答案的事实对应仍需核验。'));
+    details.append(node('summary','', '知识库引用 · '+data.sources.length+' 个片段'),node('p','muted',
+      data.basis === 'extract' ? '本地摘录来源' : '模型选择的本地资料，引用与答案的事实对应仍需核验。'));
     for (const s of data.sources) {
       const item = node('div','source');
       if (typeof s.url === 'string' && s.url.startsWith('https://')) {

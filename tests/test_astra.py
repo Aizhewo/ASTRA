@@ -415,12 +415,26 @@ class GateTests(unittest.TestCase):
         self.assertEqual(len(m.calls), 2)
         self.assertTrue(res["sources"][0]["id"] in {x["id"] for x in m.calls[1]["evidence"]})
         self.assertTrue(res["sources"][0]["url"].startswith("https://"))
+    def assert_rejected_output(self, mock):
+        # Keep the original fail-closed behavior for specific questions.
+        # A pure definition may display only the trusted local text.
+        agent = Astra(client=mock)
+        detail = agent.ask("太阳的核心温度是多少")
+        self.assertEqual(detail["status"], "error")
+        self.assertEqual(detail["sources"], [])
+        self.assertEqual(len(mock.calls), 3)
+        overview = agent.ask("太阳是什么")
+        self.assertEqual(overview["basis"], "extract")
+        intro = agent.retriever.search("太阳是什么")[0]
+        self.assertEqual(overview["answer"], intro.text)
+        self.assertEqual(overview["sources"], [intro.citation()])
+        self.assertEqual(len(mock.calls), 6)
+
     def test_invalid_citation(self):
         m = MockClient(answer='{"status":"answered","basis":"knowledge_base","answer":"test","citations":["fake"]}')
-        self.assertEqual(Astra(client=m).ask("太阳是什么")["status"], "error")
-        self.assertEqual(len(m.calls), 3)
+        self.assert_rejected_output(m)
     def test_bad_output(self):
-        self.assertEqual(Astra(client=MockClient(answer="oops")).ask("太阳是什么")["status"], "error")
+        self.assert_rejected_output(MockClient(answer="oops"))
     def test_insufficient(self):
         m = MockClient(answer='{"status":"insufficient"}')
         self.assertEqual(Astra(client=m).ask("太阳是什么")["status"], "insufficient")
@@ -639,16 +653,12 @@ class GateTests(unittest.TestCase):
                     return json.dumps({"status":"answered","basis":basis,"answer":"测试",
                                        "citations":[actual if i == "K054" else i for i in ids],
                                        "supplement":supplement})
-                r = Astra(client=MockClient(answer=invalid)).ask("太阳是什么")
-                self.assertEqual(r["status"], "error")
-                self.assertEqual(r["sources"], [])
+                self.assert_rejected_output(MockClient(answer=invalid))
 
     def test_body_cannot_invent_citation_or_url(self):
         for text in ("见 K999", "来源：https://example.org/fake"):
             m = MockClient(answer=json.dumps({"status":"answered","basis":"model","answer":text,"citations":[]}))
-            r = Astra(client=m).ask("太阳是什么")
-            self.assertEqual(r["status"], "error")
-            self.assertEqual(r["sources"], [])
+            self.assert_rejected_output(m)
 
     def test_answer_model_can_refuse_after_gate(self):
         m = MockClient(answer='{"status":"refused"}')

@@ -16,16 +16,40 @@ PERIOD = re.compile(r"(?:公转(?:周期|一周|一圈)|轨道周期|绕(?:恒�
 
 PROPERTY_SUBJECT = re.compile(r"^(?:请问)?("+"|".join(map(re.escape, sorted(OBJECTS, key=len, reverse=True)))+
                               r")(?:的)?(?:平均|赤道|表面)?(直径|半径|质量|密度|温度|公转周期|自转周期)")
+
+
+CONFIRMATION = re.compile(r"(?:已(?:经)?(?:被|获)?(?:正式)?(?:确认|证实)|是确认的行星)")
+NEGATED = re.compile(r"未|并非|不能|不是|尚无|不宜|错误|并无|没有|不可|无法|并不|并未")
+
+
+def confirms_candidate(clause):
+    """Bind confirmation to c, not to other planets in a system overview."""
+    for part in clause.split(","):
+        for match in CONFIRMATION.finditer(part):
+            before, after = part[:match.start()], part[match.end():]
+            if NEGATED.search(before):
+                continue
+            if "比邻星c" in before:
+                if not re.search(r"已(?:经)?确认的是|已确认的(?:其他|另)", part):
+                    return True
+            elif re.match(r"^\s*(?:的(?:系外)?行星)?(?:是|包括|为)?\s*比邻星c", after):
+                return True
+            elif not entities(part) and re.fullmatch(r"\s*(?:它|该行星|这颗行星)?\s*(?:是)?(?:一颗)?", before):
+                if not re.search(r"之外|另有|以外|还有|的是|包括", after) and "候选" not in clause:
+                    return True
+    return False
+
+
 def check_science_notation(text, query):
     if LARGE_MASS_UNIT.search(text):
-        raise EvidenceError("大质量须用科学计数法和标准单位。")
+        raise EvidenceError("大质量须用科学计数法和标准单位。", "UNIT")
     # Split sentences and table rows to avoid applying b's period to c.
     normalized = normalize_query(text.replace("*", "").replace("`", ""))
     requested = PROPERTY_SUBJECT.match(normalize_query(query))
     offered = PROPERTY_SUBJECT.match(normalized.strip())
     if (requested and offered and len(entities(query)) == 1
             and offered[2] == requested[2] and offered[1] != requested[1]):
-        raise EvidenceError("答复的物理量主体与用户问题不一致。")
+        raise EvidenceError("答复的物理量主体与用户问题不一致。", "SUBJECT")
     for clause in re.split(r"[。!?;\n]|,(?=\s*比邻星[bcd])", normalized):
         names = entities(clause) & {"比邻星b", "比邻星c", "比邻星d"}
         if not names:
@@ -33,16 +57,15 @@ def check_science_notation(text, query):
         if len(names) != 1:
             continue
         name = next(iter(names))
-        if name == "比邻星c" and re.search(r"(?:已(?:经)?(?:被|获)?(?:正式)?(?:确认|证实)|是确认的行星)", clause):
-            if not re.search(r"未|并非|不能|不是|尚无|不宜|错误|并无", clause):
-                raise EvidenceError("比邻星c应保留候选状态，不能断言已获确认。")
+        if name == "比邻星c" and confirms_candidate(clause):
+            raise EvidenceError("比邻星c应保留候选状态，不能断言已获确认。", "CANDIDATE")
         for match in PERIOD.finditer(clause):
             if re.search(r"不是|并非|错误|误写", clause[max(0,match.start()-8):match.end()]):
                 continue
             value, unit = float(match[1]), match[2]
             if ((name == "比邻星c" and unit in ("天","日") and 4 <= value <= 6)
                     or (name in ("比邻星b","比邻星d") and unit == "年" and 4 <= value <= 12)):
-                raise EvidenceError("比邻星行星的公转周期单位混淆。")
+                raise EvidenceError("比邻星行星的公转周期单位混淆。", "PERIOD")
 
 
 # Restrict extraction to direct statements with units. Do not equate an
@@ -84,6 +107,11 @@ def direct_claims(text, scope):
                 continue
             explicit = entities(clause)
             names = explicit or context
+            # “按太阳直径…估算，其直径…” refers back to the requested
+            # object, not the reference body used as a scale.
+            if (not explicit and len(scope) == 1 and re.match(r"^(?:其|它的)", clause)
+                    and re.search(r"(?:按|以|根据).{0,70}(?:估算|计算|推算|为参照|为基准)", sentence)):
+                names = scope
             hosts = (names & PLANETS) or (scope & PLANETS if not explicit else set())
             for count in COUNT.finditer(clause):
                 n = count_number(count[1])
@@ -133,9 +161,9 @@ def check_evidence(query, answer, supplement, basis, hits, cited):
             references = selected[key] if grounded else available[key]
             # Check contradictions even when the model drops its citations.
             if grounded and not references and (available[key] or prop == "卫星数"):
-                raise EvidenceError("引用片段缺少对应天体的" + prop + "，请核对证据。")
+                raise EvidenceError("引用片段缺少对应天体的" + prop + "，请核对证据。", "SUPPORT")
             # The index mixes approximate and equatorial diameters. Allow
             # modest rounding, but never apply that slack to discrete counts.
             tolerance = {"卫星数": 0, "直径": 0.05, "半径": 0.05}.get(prop, 0.02)
             if references and not any(isclose(value, ref, rel_tol=tolerance) for ref in references):
-                raise EvidenceError("答复中的" + prop + "与对应天体资料不符，请检查数值、单位和数量级。")
+                raise EvidenceError("答复中的" + prop + "与对应天体资料不符，请检查数值、单位和数量级。", "NUMBER")
