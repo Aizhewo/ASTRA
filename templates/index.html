@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0b1323">
+  <title>ASTRA · 星知</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script defer src="/static/app.js"></script>
+</head>
+<body>
+  <header><div class="identity"><div class="mark" aria-hidden="true">✦</div><div><h1>ASTRA <span>· 星知</span></h1><p>天文学知识问答</p></div></div><button class="ghost" id="reset" type="button">新对话</button></header>
+  <main>
+    <div class="status"><span class="dot"></span><span id="status">正在读取知识库…</span><span class="scope">仅限天文学</span></div>
+    <section id="welcome">
+      <div class="star" aria-hidden="true">✧</div>
+      <h2>探索宇宙，从一个问题开始。</h2>
+      <p>从太阳系到遥远星系，星知将依据本地天文学知识库，为你提供严谨的科普回答。</p>
+      <div class="suggestions">
+        <button type="button" data-question="为什么金星比水星更热？">为什么金星比水星更热？ <span>↗</span></button>
+        <button type="button" data-question="黑洞为什么连光也无法逃逸？">黑洞为什么连光也无法逃逸？ <span>↗</span></button>
+        <button type="button" data-question="宇宙微波背景是什么？">宇宙微波背景是什么？ <span>↗</span></button>
+        <button type="button" data-question="恒星如何形成和演化？">恒星如何形成和演化？ <span>↗</span></button>
+      </div>
+    </section>
+    <section id="messages" aria-live="polite" aria-label="对话记录"></section>
+  </main>
+  <footer>
+    <form id="composer">
+      <label for="question" class="sr-only">天文学问题</label>
+      <textarea id="question" placeholder="向星知提问…" rows="2" maxlength="1000" required></textarea>
+      <button id="send" type="submit" aria-label="发送问题">↑</button>
+    </form>
+    <p>DeepSeek + 本地知识库 · AI 回答可能存在误差</p>
+  </footer>
+</body>
+</html>
