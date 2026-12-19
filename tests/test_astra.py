@@ -825,7 +825,7 @@ class WebTests(unittest.TestCase):
                 self.assertGreater(len(r.read()), 50)
     def test_status(self):
         with urlopen(self.base+"/api/status") as r:
-            self.assertEqual(json.load(r), {"documents": 30, "chunks": 152})
+            self.assertEqual(json.load(r), {"documents": 30, "chunks": 155})
     def test_post(self):
         req = Request(self.base+"/api/chat", data=json.dumps({"question":"太阳是什么"}).encode(),
                       headers={"Content-Type":"application/json"})

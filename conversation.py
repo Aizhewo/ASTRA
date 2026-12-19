@@ -98,7 +98,8 @@ def standalone_question(text):
         return True
     if raw.endswith("呢") or FOLLOWUP_MARKER.search(raw):
         return False
-    return any(raw.startswith(name) or raw.startswith("请问"+name) for name in OBJECTS)
+    raw = re.sub(r"^(?:请问)?(?:什么是|为什么|为何)?", "", raw)
+    return raw.startswith(tuple(OBJECTS))
 
 
 def independent_turn(question, history):
@@ -130,6 +131,9 @@ def answer_focus(question, canonical, answer):
         return ()
     answer = re.sub(r"[\s*]+", "", normalize_query(answer).replace(chr(96), ""))
     if "卫星" in intent:
+        direct = re.split(r"[。;,](?:作对比|作为对比|相比之下|相较之下|而)", answer, maxsplit=1)[0]
+        if entities(direct) & MOONS:
+            answer = direct
         candidates = MOONS
     elif "行星" in intent:
         candidates = PLANETS
@@ -140,6 +144,7 @@ def answer_focus(question, canonical, answer):
     # Exclude the host, and avoid mistaking other planets used as size units
     # or examples for members of an extrasolar system.
     if "比邻星" in entities(intent) and candidates is PLANETS:
+        answer = re.sub(r"(?<!比邻星)(?<![a-z0-9])([bcd])(?![a-z0-9])", r"比邻星\1", answer)
         candidates = {n for n in PLANETS if n.startswith("比邻星")}
     mentioned = entities(question)
     names = tuple(n for n in topics(answer) if n in candidates and n not in mentioned)
@@ -163,7 +168,7 @@ def compared_attribute(tail, previous):
     for cues, attr in (("重轻", "质量"), ("冷热", "温度"), ("远近", "距离")):
         if re.search("[" + cues + "](?:多少|得多|很多|一些|吗|呢|啊|么)?$", tail):
             return attr
-    if re.search(r"[快慢强弱]", tail):
+    if previous in {"内部结构", "内部构造", "磁场", "大气"} or re.search(r"[快慢强弱]", tail):
         return ""
     return previous
 
@@ -212,6 +217,15 @@ def resolve_context(normalized, previous="", history=None):
         if neighbour and raw in OBJECTS and raw != neighbour["subject"]:
             attr = neighbour["attribute"] or ("的直径" if re.match(r"(?:更|还|要)?(?:大|小)", neighbour["tail"]) else "")
             return Resolution(neighbour["subject"] + attr + "比" + raw + neighbour["tail"], True, False, True)
+        distance_tail = PRONOUN.sub("", pending, count=1)
+        if COMPARE.fullmatch(distance_tail) and compared_attribute(distance_tail, "") == "距离":
+            # A bare reply supplies the distance reference, not a new subject.
+            earlier = recent_queries(history[:-1], previous)
+            if earlier:
+                _, subject = frame(earlier[0])
+                if subject and raw != subject and raw not in topics(pending):
+                    return Resolution(subject + "到" + raw + "的距离" + distance_tail, True, False, True)
+            return Resolution(normalized, ambiguous=True)
         if COMPARE.fullmatch(pending) and raw not in topics(pending):
             return Resolution(raw + pending, True, False, True)
         pronoun = PRONOUN.match(pending)
@@ -227,7 +241,7 @@ def resolve_context(normalized, previous="", history=None):
             names, primary = focus, focus[0] if len(focus) == 1 else ""
     focus_certain = len(focus) == 1
     pair = names if len(names) == 2 else ()
-    if len(names) == 1 and not focus:
+    if len(names) == 1 and not focus and not re.search(r"有(?:没有)?(?:系外)?行星|行星系统|有(?:没有)?(?:天然)?卫星", last):
         for earlier in recent[1:]:
             other, _ = frame(earlier)
             if len(other) != 1:
@@ -274,6 +288,9 @@ def resolve_context(normalized, previous="", history=None):
 
     # E.g. 地球 -> 比木星大吗. The explicit name is the comparison target,
     # not the omitted subject. A prior symmetric comparison is ambiguous.
+    comparison = PRONOUN.sub("", short, count=1)
+    if COMPARE.fullmatch(comparison) and compared_attribute(comparison, "") == "距离":
+        return Resolution(normalized, ambiguous=True)
     if COMPARE.fullmatch(short):
         targets = topics(short)
         if primary and targets and primary not in targets:

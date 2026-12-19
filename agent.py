@@ -238,10 +238,12 @@ class Astra:
                     if target == "木星":
                         detail += f"例如{options}？"
                     return result("clarify", detail+"若未指定物理量，我将默认比较直径。")
+                if re.search(r"比.+[远近](?:吗|呢|多少)?[?？]?$", question):
+                    return result("clarify", "你想比较哪两颗天体到哪个参照物的距离？例如地球和木星到太阳的距离。")
                 return result("clarify", CLARIFY)
             hits = self.retriever.search(query, limit=5)
             subject = definition_subject(question)
-            independent = independent_turn(question, history) or bool(subject and "什么是" in question)
+            independent = independent_turn(question, history)
             overview = independent and subject and entities(normalize_query(query)) == {subject}
             intro = None
             if overview:

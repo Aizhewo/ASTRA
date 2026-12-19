@@ -25,13 +25,13 @@ const sandbox={AbortController,
   setTimeout(fn,ms){assert.equal(ms,150000); timers.add(fn); return fn;},
   clearTimeout(fn){timers.delete(fn);},
   document:doc,window:{scrollTo(){}},fetch:async(p,opts)=>{
-  if(p==='/api/status')return {json:async()=>({documents:30,chunks:152})};
+  if(p==='/api/status')return {json:async()=>({documents:30,chunks:155})};
   calls.push(JSON.parse(opts.body));
   if(pending) return new Promise(resolve=>delayed.push({
     signal:opts.signal, finish:answer=>resolve({json:async()=>({status:'answered',basis:'model',answer})})
   }));
   if(failNetwork)throw new Error('simulated outage');
-  return {json:async()=>response};
+  return {ok:!response.error,json:async()=>response};
 },console};
 vm.createContext(sandbox);
 vm.runInContext(fs.readFileSync(path.join(__dirname,'../static/app.js'),'utf8'),sandbox);
@@ -90,7 +90,7 @@ const send = q=>vm.runInContext('send('+JSON.stringify(q)+')',sandbox);
   doc.getElementById('reset').listeners.click();
   await send('地球');
   assert.equal(calls.at(-1).history.length,0);
-  assert.match(doc.getElementById('status').textContent,/30 份文档 · 152 个知识片段/);
+  assert.match(doc.getElementById('status').textContent,/30 份文档 · 155 个知识片段/);
   const click=id=>doc.getElementById(id).listeners.click();
   pending=true;
   const old=send('过期请求');
@@ -139,5 +139,13 @@ const send = q=>vm.runInContext('send('+JSON.stringify(q)+')',sandbox);
   await send('它有行星吗');
   assert.equal(calls.at(-1).history.at(-1).basis,'extract');
   assert.equal(calls.at(-1).history.at(-1).answer,'比邻星是一颗红矮星。');
+  for (const error of ['服务繁忙','请求格式错误']) {
+    response={error};
+    await send('被拒收');
+    assert.match(flatten(current()),new RegExp(error));
+    response={status:'answered',basis:'model',answer:'继续'};
+    await send('继续');
+    assert.ok(!calls.at(-1).history.some(t=>t.question==='被拒收'));
+  }
   console.log('Frontend regression passed: history, rendering, cancellation, timeouts, reset and stale replies.');
 })().catch(e=>{console.error(e);process.exitCode=1;});

@@ -145,10 +145,12 @@ async function send(question) {
   const job = {controller:new AbortController(), target, question};
   active = job;
   job.timer = setTimeout(()=>stopWaiting(job,'等待超时，本轮未加入对话记忆。请检查网络或稍后重试。'), WAIT_LIMIT_MS);
+  let record = true;
   let turn = {question:clip(question,1000), status:'error', answer:'', basis:'unknown'};
   try {
     const response = await fetch('/api/chat',{method:'POST',signal:job.controller.signal,headers:{'Content-Type':'application/json'},
       body:JSON.stringify({question,history:conversationHistory})});
+    record = response.ok !== false;
     const data = await response.json();
     if (job !== active) return;
     renderAnswer(data.answer ? data : {status:'error',answer:data.error || '请求失败。'},target,question);
@@ -165,7 +167,7 @@ async function send(question) {
   } finally {
     // Cancellation, reset and late replies must not mutate the next request.
     if (job === active) {
-      conversationHistory.push(turn);
+      if (record) conversationHistory.push(turn);
       conversationHistory = trimHistory(conversationHistory);
       release(job);
       scrollEnd();
